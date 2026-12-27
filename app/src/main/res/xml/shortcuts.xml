@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_expense"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_add"
+        android:shortcutShortLabel="@string/shortcut_expense"
+        android:shortcutLongLabel="@string/shortcut_expense">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.lokesh.tally"
+            android:targetClass="com.lokesh.tally.MainActivity">
+            <extra android:name="tally_action" android:value="new_expense"/>
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="new_income"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_add"
+        android:shortcutShortLabel="@string/shortcut_income"
+        android:shortcutLongLabel="@string/shortcut_income">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.lokesh.tally"
+            android:targetClass="com.lokesh.tally.MainActivity">
+            <extra android:name="tally_action" android:value="new_income"/>
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="open_vaults"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_vaults"
+        android:shortcutShortLabel="@string/shortcut_vaults"
+        android:shortcutLongLabel="@string/shortcut_vaults">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.lokesh.tally"
+            android:targetClass="com.lokesh.tally.MainActivity">
+            <extra android:name="tally_action" android:value="vaults"/>
+        </intent>
+    </shortcut>
+</shortcuts>

@@ -1,0 +1,23 @@
+-keep class com.lokesh.tally.data.** { *; }
+-keepnames class * extends androidx.room.RoomDatabase
+
+# PdfBox-Android & BouncyCastle (targeted keep rules for offline RC4/AES PDF statement parsing)
+-keep class com.tom_roush.pdfbox.android.** { *; }
+-keep class com.tom_roush.pdfbox.pdmodel.encryption.** { *; }
+-keep class com.tom_roush.pdfbox.pdmodel.font.** { *; }
+-keep class com.tom_roush.pdfbox.filter.** { *; }
+-keep class com.tom_roush.fontbox.** { *; }
+-keep class org.bouncycastle.jce.provider.BouncyCastleProvider { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.AES** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.ARC4** { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.MD5** { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.SHA** { *; }
+-keep class org.bouncycastle.crypto.engines.AES** { *; }
+-keep class org.bouncycastle.crypto.engines.RC4** { *; }
+-keep class org.bouncycastle.crypto.digests.** { *; }
+-keep class org.bouncycastle.crypto.modes.** { *; }
+-keep class org.bouncycastle.crypto.paddings.** { *; }
+-keep class org.bouncycastle.crypto.params.** { *; }
+-keep class org.bouncycastle.asn1.** { *; }
+-dontwarn org.bouncycastle.**
+-dontwarn com.tom_roush.**

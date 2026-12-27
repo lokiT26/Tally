@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Tally</string>
+    <string name="shortcut_expense">+ Log Expense</string>
+    <string name="shortcut_income">+ Log Income</string>
+    <string name="shortcut_vaults">Vaults &amp; Cards</string>
+</resources>

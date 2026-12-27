@@ -1,0 +1,2467 @@
+package com.lokesh.tally.ui.screens
+
+import android.Manifest
+import android.app.KeyguardManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lokesh.tally.data.*
+import com.lokesh.tally.ui.TallyViewModel
+import com.lokesh.tally.ui.components.*
+import com.lokesh.tally.ui.theme.LocalCurrencySpec
+import com.lokesh.tally.ui.theme.LocalHapticsEnabled
+import com.lokesh.tally.ui.theme.Palette
+import com.lokesh.tally.ui.theme.tally
+import com.lokesh.tally.util.CurrencySpec
+import com.lokesh.tally.util.Dates
+import com.lokesh.tally.util.GroupingStyle
+import com.lokesh.tally.util.MoneyFormat
+import com.lokesh.tally.util.TimelineSummary
+import kotlinx.coroutines.launch
+import sh.calvin.reorderable.ReorderableItem
+import sh.calvin.reorderable.rememberReorderableLazyListState
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
+
+@Composable
+fun SettingsScreen(
+    vm: TallyViewModel,
+    settings: AppSettings,
+    accounts: List<Account>,
+    categories: List<Category>,
+    streams: List<IncomeStream>,
+    funds: List<VirtualFund>,
+    investments: List<Investment>,
+    rules: List<RecurringRule>,
+    timelines: List<TimelineEvent> = emptyList(),
+    activeTimelineSummary: TimelineSummary? = null,
+    onOpenTripsManager: () -> Unit = {},
+    onImportPdfStatement: () -> Unit = {},
+    onEnsureNotificationPermission: () -> Unit,
+    onResetAllData: () -> Unit,
+    onShowMessage: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val t = tally
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val spec = LocalCurrencySpec.current
+
+    // Hoisted outside AnimatedContent so returning from Optional & Advanced preserves exact scroll position!
+    val mainSettingsListState = rememberLazyListState()
+    val optionalSettingsListState = rememberLazyListState()
+
+    var nameInput by remember(settings.userName) { mutableStateOf(settings.userName) }
+    var showCurrencyDialog by remember { mutableStateOf(false) }
+    var showSpendCapDialog by remember { mutableStateOf(false) }
+    var showPulseCardDialog by remember { mutableStateOf(false) }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showPinSetupDialog by remember { mutableStateOf(false) }
+
+    var showCategoriesManager by remember { mutableStateOf(false) }
+    var editingCategory by remember { mutableStateOf<Category?>(null) }
+    var showCategoryDialog by remember { mutableStateOf(false) }
+
+    var showStreamsManager by remember { mutableStateOf(false) }
+    var editingStream by remember { mutableStateOf<IncomeStream?>(null) }
+    var showStreamDialog by remember { mutableStateOf(false) }
+
+    val metrics by vm.metrics.collectAsStateWithLifecycle()
+
+    var showRecurringManager by remember { mutableStateOf(false) }
+    var editingRule by remember { mutableStateOf<RecurringRule?>(null) }
+    var showRuleDialog by remember { mutableStateOf(false) }
+
+    var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
+    var showResetAllConfirm by remember { mutableStateOf(false) }
+    var showSmsPermissionGuide by remember { mutableStateOf(false) }
+    var showMutedSendersDialog by remember { mutableStateOf(false) }
+    var showOptionalFeaturesScreen by remember { mutableStateOf(false) }
+    var showExportPickerDialog by remember { mutableStateOf(false) }
+    var showLedgerDetailsDialog by remember { mutableStateOf(false) }
+    var ledgerLastCheckedNote by remember { mutableStateOf("Verified just now") }
+    var aiAdvisorPromptText by remember { mutableStateOf<String?>(null) }
+
+    var batteryUnrestricted by remember {
+        mutableStateOf(
+            context.getSystemService(PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+        )
+    }
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, ev ->
+            if (ev == Lifecycle.Event.ON_RESUME) {
+                batteryUnrestricted = context.getSystemService(PowerManager::class.java)
+                    ?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    BackHandler(enabled = showOptionalFeaturesScreen) {
+        showOptionalFeaturesScreen = false
+    }
+
+    val smsPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val readGranted = grants[Manifest.permission.READ_SMS] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+        if (readGranted) {
+            vm.enableSmsTrackingFromNow()
+            onShowMessage("SMS Assistant enabled")
+        } else {
+            showSmsPermissionGuide = true
+        }
+    }
+
+    var dbReport by remember { mutableStateOf<DatabaseHealthReport?>(null) }
+
+    LaunchedEffect(Unit) {
+        dbReport = vm.repo.auditAndReconcileDatabase()
+    }
+
+    // SAF Backup & Export Launchers
+    val exportZipLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        vm.repo.exportZipBundle(out)
+                    }
+                }.onSuccess { onShowMessage("ZIP backup saved ✓") }
+                    .onFailure { onShowMessage("Export failed") }
+            }
+        }
+    }
+
+    val exportJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                runCatching {
+                    val json = vm.repo.exportBackupJsonString()
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                }.onSuccess { onShowMessage("JSON backup saved ✓") }
+                    .onFailure { onShowMessage("Export failed") }
+            }
+        }
+    }
+
+    val exportCsvLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                runCatching {
+                    val csv = vm.repo.exportLedgerCsvString()
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(csv.toByteArray(Charsets.UTF_8)) }
+                }.onSuccess { onShowMessage("CSV exported ✓") }
+                    .onFailure { onShowMessage("CSV export failed") }
+            }
+        }
+    }
+
+    val restoreLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            pendingRestoreUri = uri
+        }
+    }
+
+    fun copyToClipboard(label: String, text: String, toast: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        onShowMessage(toast)
+    }
+
+    AnimatedContent(
+        targetState = showOptionalFeaturesScreen,
+        transitionSpec = {
+            if (targetState) {
+                (slideInHorizontally(tween(220)) { it / 4 } + fadeIn(tween(180))) togetherWith
+                    (slideOutHorizontally(tween(180)) { -it / 5 } + fadeOut(tween(140)))
+            } else {
+                (slideInHorizontally(tween(220)) { -it / 5 } + fadeIn(tween(180))) togetherWith
+                    (slideOutHorizontally(tween(180)) { it / 4 } + fadeOut(tween(140)))
+            }
+        },
+        label = "settings_subscreen"
+    ) { isOptionalSubScreen ->
+        if (isOptionalSubScreen) {
+            LazyColumn(
+                state = optionalSettingsListState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
+            ) {
+                item(key = "opt_topbar") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconBubble(Icons.AutoMirrored.Rounded.ArrowBack, onClick = { showOptionalFeaturesScreen = false })
+                        Spacer(Modifier.width(14.dp))
+                        Column {
+                            Text("Optional & Advanced", style = MaterialTheme.typography.headlineMedium, color = t.text)
+                            Text(
+                                "Extra tools stay quiet until you turn them on",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = t.textMuted
+                            )
+                        }
+                    }
+                }
+
+                // 1. HOME & BUDGET (Slim 2-row card)
+                item(key = "opt_home_budget") {
+                    SectionHeader("Home & Budget")
+                    val budgetTrailing = if (settings.useMonthlySpendCap && settings.monthlySpendCapMinor > 0L) {
+                        "${MoneyFormat.format(settings.monthlySpendCapMinor, spec)}/mo"
+                    } else {
+                        "Off"
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(t.card)
+                            .padding(vertical = 4.dp)
+                    ) {
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.TrackChanges,
+                            title = "Monthly Budget",
+                            trailingValue = budgetTrailing,
+                            onClick = { showSpendCapDialog = true }
+                        )
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.DashboardCustomize,
+                            title = "Home Card Insights",
+                            trailingValue = "${settings.pulseEnabledInsightCount} shown",
+                            onClick = { showPulseCardDialog = true }
+                        )
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.Luggage,
+                            title = "Trips & Timelines",
+                            trailingValue = when {
+                                activeTimelineSummary != null -> "${activeTimelineSummary.timeline.emoji} Active"
+                                timelines.isNotEmpty() -> "${timelines.size} saved"
+                                else -> "None"
+                            },
+                            onClick = onOpenTripsManager
+                        )
+                    }
+                }
+
+                // 2. AUTOMATION & REMINDERS (Compact SMS toggle + 1-line Recurring Reminders manager)
+                item(key = "opt_automation") {
+                    SectionHeader("Automation & Reminders")
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(t.card)
+                            .padding(vertical = 6.dp)
+                    ) {
+                        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                            SettingsToggleRow(
+                                icon = Icons.Rounded.Sms,
+                                title = "SMS Transaction Assistant",
+                                subtitle = if (settings.smsTrackingEnabled) {
+                                    "Active · Silent confirm queue on Home"
+                                } else {
+                                    "Off · Detects future bank & UPI SMS"
+                                },
+                                checked = settings.smsTrackingEnabled,
+                                onCheckedChange = { wantEnabled ->
+                                    if (!wantEnabled) {
+                                        vm.disableSmsTracking()
+                                        onShowMessage("SMS Assistant off")
+                                    } else {
+                                        val hasRead = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.READ_SMS
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        val hasReceive = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECEIVE_SMS
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (hasRead && hasReceive) {
+                                            vm.enableSmsTrackingFromNow()
+                                            onShowMessage("SMS Assistant enabled")
+                                        } else {
+                                            smsPermLauncher.launch(
+                                                arrayOf(
+                                                    Manifest.permission.READ_SMS,
+                                                    Manifest.permission.RECEIVE_SMS,
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+                            if (settings.smsMutedSenders.isNotEmpty()) {
+                                Spacer(Modifier.height(8.dp))
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(t.cardAlt)
+                                        .clickable { showMutedSendersDialog = true }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        "Muted senders (${settings.smsMutedSenders.size})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = t.textMuted
+                                    )
+                                    Text(
+                                        "Manage",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = t.accentStrong
+                                    )
+                                }
+                            }
+                        }
+                        HorizontalDivider(color = t.divider, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.PictureAsPdf,
+                            title = "Import PDF Statement",
+                            trailingValue = "Offline PDF",
+                            onClick = onImportPdfStatement
+                        )
+                        HorizontalDivider(color = t.divider, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
+                        val activeRuleCount = rules.count { it.active }
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.EventRepeat,
+                            title = "Recurring Bills, SIPs & Income",
+                            trailingValue = if (activeRuleCount > 0) "$activeRuleCount active" else "None",
+                            onClick = { showRecurringManager = true }
+                        )
+                    }
+                }
+
+                // 3. TOOLS & DIAGNOSTICS (Slim 2-row card)
+                item(key = "opt_tools") {
+                    SectionHeader("Tools & Diagnostics")
+                    val rep = dbReport
+                    val dbTrailing = when {
+                        rep == null -> "Verify"
+                        rep.verifiedOk -> "${rep.entryCount} entries · Verified ✓"
+                        else -> "Reconcile"
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(t.card)
+                            .padding(vertical = 4.dp)
+                    ) {
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.AutoAwesome,
+                            title = "30-Day AI Advisor Prompt",
+                            trailingValue = "Preview",
+                            onClick = {
+                                scope.launch {
+                                    aiAdvisorPromptText = vm.repo.buildAiAdvisorPrompt()
+                                }
+                            }
+                        )
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.Verified,
+                            title = "SQLite WAL Ledger",
+                            trailingValue = dbTrailing,
+                            onClick = {
+                                scope.launch {
+                                    val report = vm.repo.auditAndReconcileDatabase()
+                                    dbReport = report
+                                    ledgerLastCheckedNote = "Verified just now"
+                                    showLedgerDetailsDialog = true
+                                    onShowMessage(
+                                        if (report.verifiedOk) "SQLite WAL verified ✓ · ${report.entryCount} entries"
+                                        else "SQLite WAL reconciled ✓"
+                                    )
+                                }
+                            }
+                        )
+                    }
+                    Spacer(Modifier.height(20.dp))
+                }
+            }
+        } else {
+            LazyColumn(
+                state = mainSettingsListState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
+            ) {
+                // Top Bar + Sleek Inline Profile Card (Tidy Sibling!)
+                item(key = "topbar_profile") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconBubble(Icons.AutoMirrored.Rounded.ArrowBack, onClick = onClose)
+                        Spacer(Modifier.width(14.dp))
+                        Text("Settings", style = MaterialTheme.typography.headlineMedium, color = t.text)
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(t.card)
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(Brush.linearGradient(listOf(t.accentStrong, t.accent.partner))),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                (nameInput.firstOrNull()?.uppercaseChar() ?: 'T').toString(),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White
+                            )
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "Your name",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = t.textMuted,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    "${nameInput.length}/30",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (nameInput.length >= 30) Palette.danger else t.textFaint
+                                )
+                            }
+                            Spacer(Modifier.height(2.dp))
+                            BasicTextField(
+                                value = nameInput,
+                                onValueChange = {
+                                    if (it.length <= 30) {
+                                        nameInput = it
+                                        scope.launch { vm.repo.settings.setUserName(nameInput) }
+                                    }
+                                },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.titleMedium.copy(color = t.text),
+                                cursorBrush = SolidColor(t.accentStrong),
+                                modifier = Modifier.fillMaxWidth(),
+                                decorationBox = { inner ->
+                                    if (nameInput.isEmpty()) {
+                                        Text(
+                                            "Tap to add",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = t.textFaint
+                                        )
+                                    }
+                                    inner()
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // 2. COMPACT APPEARANCE CARD
+                item(key = "appearance") {
+                    SectionHeader("Appearance")
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(t.card)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(50))
+                                .background(t.cardAlt)
+                                .padding(4.dp)
+                        ) {
+                            listOf(0 to "System", 1 to "Light", 2 to "Dark").forEach { (mode, label) ->
+                                val active = settings.themeMode == mode
+                                Box(
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (active) t.card else Color.Transparent)
+                                        .clickable { scope.launch { vm.repo.settings.setThemeMode(mode) } }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (active) t.text else t.textMuted
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Palette.accents.forEachIndexed { idx, acc ->
+                                val selected = settings.accentIndex == idx
+                                Box(
+                                    Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(Brush.linearGradient(listOf(acc.strong, acc.partner)))
+                                        .border(if (selected) 2.5.dp else 0.dp, t.text, CircleShape)
+                                        .clickable { scope.launch { vm.repo.settings.setAccentIndex(idx) } },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (selected) Icon(Icons.Rounded.Check, null, tint = Color.White, modifier = Modifier.size(17.dp))
+                                }
+                            }
+                        }
+
+                        if (settings.themeMode != 1) {
+                            SettingsCompactToggleRow(
+                                icon = Icons.Rounded.DarkMode,
+                                title = "Pure black (AMOLED)",
+                                checked = settings.amoled,
+                                onCheckedChange = { scope.launch { vm.repo.settings.setAmoled(it) } }
+                            )
+                        }
+                        SettingsCompactToggleRow(
+                            icon = Icons.Rounded.Vibration,
+                            title = "Tactile Haptics",
+                            checked = settings.haptics,
+                            onCheckedChange = { scope.launch { vm.repo.settings.setHaptics(it) } }
+                        )
+                    }
+                }
+
+                // 3. SLIM GENERAL CARD (Single-line trailing-value rows)
+                item(key = "general_section") {
+                    SectionHeader("General")
+                    val catPreview = remember(categories) {
+                        val shown = categories.take(3).joinToString(" ") { it.emoji }
+                        val rem = (categories.size - 3).coerceAtLeast(0)
+                        if (rem > 0) "$shown +$rem" else shown.ifBlank { "${categories.size}" }
+                    }
+                    val streamPreview = remember(streams) {
+                        val shown = streams.take(3).joinToString(" ") { it.emoji }
+                        val rem = (streams.size - 3).coerceAtLeast(0)
+                        if (rem > 0) "$shown +$rem" else shown.ifBlank { "${streams.size}" }
+                    }
+                    val lockLabel = when (settings.appLockMode) {
+                        AppLockMode.PIN -> "PIN"
+                        AppLockMode.DEVICE_CREDENTIAL -> "Biometric"
+                        else -> "Off"
+                    }
+                    val privacySummary = when {
+                        settings.appLockMode != AppLockMode.NONE && settings.blurOnStartup -> "$lockLabel · Blur"
+                        settings.blurOnStartup -> "Blur ON"
+                        else -> lockLabel
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(t.card)
+                            .padding(vertical = 4.dp)
+                    ) {
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.CurrencyRupee,
+                            title = "Currency",
+                            trailingValue = "${settings.currencySymbol.trim()} ${settings.currencyCode}",
+                            onClick = { showCurrencyDialog = true }
+                        )
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.Category,
+                            title = "Expense Categories",
+                            trailingValue = catPreview,
+                            onClick = { showCategoriesManager = true }
+                        )
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.AccountBalanceWallet,
+                            title = "Income Streams",
+                            trailingValue = streamPreview,
+                            onClick = { showStreamsManager = true }
+                        )
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.Lock,
+                            title = "App Lock & Privacy",
+                            trailingValue = privacySummary,
+                            onClick = { showPrivacyDialog = true }
+                        )
+                    }
+                }
+
+                // 4. OPTIONAL & ADVANCED HUB (1 slim row)
+                item(key = "optional_features_hub") {
+                    Spacer(Modifier.height(12.dp))
+                    val activeFlags = buildList {
+                        if (settings.smsTrackingEnabled) add("SMS ON")
+                        if (settings.useMonthlySpendCap) add("Budget")
+                        if (activeTimelineSummary != null) add("Trip active")
+                        val activeRulesCount = rules.count { it.active }
+                        if (activeRulesCount > 0) add("$activeRulesCount ${if (activeRulesCount == 1) "rule" else "rules"}")
+                    }
+                    val hubTrailing = when {
+                        activeFlags.isEmpty() -> "More"
+                        activeFlags.size == 1 -> activeFlags.first()
+                        else -> "${activeFlags.size} active"
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(t.card)
+                            .padding(vertical = 4.dp)
+                    ) {
+                        SettingsCompactRow(
+                            icon = Icons.Rounded.Extension,
+                            title = "Optional & Advanced",
+                            trailingValue = hubTrailing,
+                            onClick = { showOptionalFeaturesScreen = true }
+                        )
+                    }
+                }
+
+                // 5. COMPACT BACKUP & DATA (Side-by-side Export/Restore + slim Reset row)
+                item(key = "database_backup") {
+                    SectionHeader("Data & Backup")
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(t.card)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(t.cardAlt)
+                                    .clickable { showExportPickerDialog = true }
+                                    .padding(vertical = 10.dp, horizontal = 10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(Icons.Rounded.FolderZip, null, tint = t.accentStrong, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Backup / Export", style = MaterialTheme.typography.labelLarge, color = t.text, maxLines = 1)
+                                }
+                                Text(
+                                    ".zip · .json · .csv",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = t.textMuted,
+                                    maxLines = 1
+                                )
+                            }
+                            Column(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(t.cardAlt)
+                                    .clickable {
+                                        restoreLauncher.launch(
+                                            arrayOf("application/zip", "application/json", "application/octet-stream", "*/*")
+                                        )
+                                    }
+                                    .padding(vertical = 10.dp, horizontal = 10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(Icons.Rounded.Download, null, tint = t.accentStrong, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Restore", style = MaterialTheme.typography.labelLarge, color = t.text, maxLines = 1)
+                                }
+                                Text(
+                                    "From .zip or .json",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = t.textMuted,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { showResetAllConfirm = true }
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.RestartAlt, null, tint = Palette.danger, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "Reset All Data & Start Fresh",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Palette.danger,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(Icons.Rounded.ChevronRight, null, tint = t.textFaint, modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 16.dp, bottom = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Tally 1.0", style = MaterialTheme.typography.labelSmall, color = t.textFaint)
+                        Text("  •  ", style = MaterialTheme.typography.labelSmall, color = t.accentStrong)
+                        Text("100% offline", style = MaterialTheme.typography.labelSmall, color = t.textFaint)
+                        Text("  •  ", style = MaterialTheme.typography.labelSmall, color = t.accentStrong)
+                        Text("Zero internet", style = MaterialTheme.typography.labelSmall, color = t.textFaint)
+                    }
+                }
+            }
+        }
+    }
+
+    if (showExportPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportPickerDialog = false },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Backup & Export") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DialogOptionRow(
+                        icon = Icons.Rounded.FolderZip,
+                        title = "Full Backup (.zip)",
+                        subtitle = "All accounts, entries + receipt photos",
+                        onClick = {
+                            showExportPickerDialog = false
+                            exportZipLauncher.launch("Tally_Backup_${LocalDate.now()}.zip")
+                        }
+                    )
+                    DialogOptionRow(
+                        icon = Icons.Rounded.UploadFile,
+                        title = "Lightweight Backup (.json)",
+                        subtitle = "Complete data without receipt photos",
+                        onClick = {
+                            showExportPickerDialog = false
+                            exportJsonLauncher.launch("Tally_Backup_${LocalDate.now()}.json")
+                        }
+                    )
+                    DialogOptionRow(
+                        icon = Icons.Rounded.TableChart,
+                        title = "Spreadsheet (.csv)",
+                        subtitle = "Open ledger in Excel or Google Sheets",
+                        onClick = {
+                            showExportPickerDialog = false
+                            exportCsvLauncher.launch("Tally_Ledger_${LocalDate.now()}.csv")
+                        }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showExportPickerDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showPrivacyDialog) {
+        AlertDialog(
+            onDismissRequest = { showPrivacyDialog = false },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("App Lock & Privacy") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    SettingsToggleRow(
+                        icon = Icons.Rounded.VisibilityOff,
+                        title = "Privacy Blur on Launch",
+                        subtitle = "Start with amounts masked until you tap the eye icon",
+                        checked = settings.blurOnStartup,
+                        onCheckedChange = { scope.launch { vm.repo.settings.setBlurOnStartup(it) } }
+                    )
+                    HorizontalDivider(color = t.divider)
+                    Text("App Lock", style = MaterialTheme.typography.labelLarge, color = t.textMuted)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            Triple(AppLockMode.NONE, "Off", "Open Tally immediately"),
+                            Triple(AppLockMode.PIN, "4-Digit PIN", "Unlock with a private 4-digit PIN"),
+                            Triple(AppLockMode.DEVICE_CREDENTIAL, "Biometric / Device Lock", "Fingerprint, face or phone screen lock"),
+                        ).forEach { (mode, label, desc) ->
+                            val selected = settings.appLockMode == mode
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (selected) t.accentSoft else t.cardAlt)
+                                    .border(
+                                        1.dp,
+                                        if (selected) t.accentStrong.copy(alpha = 0.45f) else Color.Transparent,
+                                        RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable {
+                                        when (mode) {
+                                            AppLockMode.NONE -> {
+                                                if (settings.appLockMode != AppLockMode.NONE) {
+                                                    scope.launch { vm.repo.settings.setAppLock(AppLockMode.NONE) }
+                                                    onShowMessage("App lock off")
+                                                }
+                                            }
+                                            AppLockMode.PIN -> {
+                                                showPinSetupDialog = true
+                                            }
+                                            AppLockMode.DEVICE_CREDENTIAL -> {
+                                                val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                                                if (!km.isDeviceSecure) {
+                                                    onShowMessage("Set a phone screen lock first")
+                                                } else {
+                                                    scope.launch {
+                                                        vm.repo.settings.setAppLock(AppLockMode.DEVICE_CREDENTIAL)
+                                                        onShowMessage("Biometric lock enabled")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(label, style = MaterialTheme.typography.titleSmall, color = t.text)
+                                    Text(desc, style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+                                }
+                                if (selected) {
+                                    Icon(Icons.Rounded.CheckCircle, null, tint = t.accentStrong, modifier = Modifier.size(19.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPrivacyDialog = false }) { Text("Done", color = t.accentStrong) }
+            }
+        )
+    }
+
+    if (showRecurringManager) {
+        AlertDialog(
+            onDismissRequest = { showRecurringManager = false },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Recurring Reminders", modifier = Modifier.weight(1f))
+                    TextButton(onClick = { editingRule = null; showRuleDialog = true }) {
+                        Text("+ Add", color = t.accentStrong, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            text = {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (rules.any { it.active } && !batteryUnrestricted) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Palette.warning.copy(alpha = 0.14f))
+                                .clickable {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                    }.onFailure {
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                Uri.fromParts("package", context.packageName, null)
+                                            )
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.BatteryChargingFull, null, tint = Palette.warning, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("Allow unrestricted background", style = MaterialTheme.typography.labelLarge, color = t.text)
+                                Text("Prevents phone battery saver from delaying reminders", style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+                            }
+                            Icon(Icons.Rounded.ChevronRight, null, tint = t.textMuted, modifier = Modifier.size(18.dp))
+                        }
+                    }
+
+                    if (rules.isEmpty()) {
+                        Text(
+                            "No recurring bills, SIPs, or income reminders yet. Tap + Add to schedule exact offline notifications.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = t.textMuted
+                        )
+                    } else {
+                        rules.forEach { r ->
+                            val typeBadge = when (r.entryType) {
+                                EntryType.INVEST_BUY -> "📈 SIP"
+                                EntryType.INCOME -> "💰 Income"
+                                else -> "💸 Bill"
+                            }
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(t.cardAlt)
+                                    .clickable { editingRule = r; showRuleDialog = true }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(r.title, style = MaterialTheme.typography.titleSmall, color = t.text)
+                                    Text(
+                                        "$typeBadge · ${r.frequency.lowercase().replaceFirstChar { it.uppercase() }} · Next ${Dates.formatDayLabel(r.nextEpochDay)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = t.textMuted
+                                    )
+                                }
+                                MoneyText(r.amountMinor, style = MaterialTheme.typography.labelLarge, color = t.text)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showRecurringManager = false }) { Text("Done", color = t.accentStrong) }
+            }
+        )
+    }
+
+    if (showLedgerDetailsDialog) {
+        val rep = dbReport
+        AlertDialog(
+            onDismissRequest = { showLedgerDetailsDialog = false },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("SQLite WAL Ledger") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Palette.income.copy(alpha = 0.14f))
+                            .border(1.dp, Palette.income.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.Verified, null, tint = Palette.income, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                if (rep?.verifiedOk == true) "100% Verified & Reconciled ✓" else "Reconciling Ledger...",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = t.text
+                            )
+                            Text(
+                                "All balances match deterministic ledger history · $ledgerLastCheckedNote",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = t.textMuted
+                            )
+                        }
+                    }
+
+                    if (rep != null) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(t.cardAlt)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            LedgerDetailRow(
+                                label = "Ledger Entries",
+                                value = "${rep.entryCount} ${if (rep.entryCount == 1) "entry" else "entries"} · ${rep.lineItemCount} ${if (rep.lineItemCount == 1) "item" else "items"}"
+                            )
+                            HorizontalDivider(color = t.divider)
+                            LedgerDetailRow(
+                                label = "Accounts & Cards",
+                                value = "${rep.accountCount} active"
+                            )
+                            HorizontalDivider(color = t.divider)
+                            LedgerDetailRow(
+                                label = "Funds & Investments",
+                                value = "${rep.fundCount} ${if (rep.fundCount == 1) "fund" else "funds"} · ${rep.investmentCount} ${if (rep.investmentCount == 1) "investment" else "investments"}"
+                            )
+                            HorizontalDivider(color = t.divider)
+                            LedgerDetailRow(
+                                label = "Database File (WAL)",
+                                value = formatStorageBytes(rep.dbSizeBytes)
+                            )
+                            HorizontalDivider(color = t.divider)
+                            LedgerDetailRow(
+                                label = "Receipt Photos",
+                                value = "${rep.receiptPhotoCount} WebP · ${formatStorageBytes(rep.receiptBytes)}"
+                            )
+                            HorizontalDivider(color = t.divider)
+                            LedgerDetailRow(
+                                label = "Storage Engine",
+                                value = "Room v7 · 100% Offline"
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { showLedgerDetailsDialog = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+                ) { Text("Done", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            dbReport = vm.repo.auditAndReconcileDatabase()
+                            ledgerLastCheckedNote = "Re-verified just now ✓"
+                            onShowMessage("SQLite WAL re-verified ✓")
+                        }
+                    }
+                ) { Text("Re-Verify", color = t.accentStrong) }
+            }
+        )
+    }
+
+    aiAdvisorPromptText?.let { prompt ->
+        AlertDialog(
+            onDismissRequest = { aiAdvisorPromptText = null },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = t.accentStrong,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Text("30-Day AI Advisor Prompt")
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Copy this offline summary and paste it into any AI chat (Gemini, ChatGPT, Claude) for tailored insights on your spending, savings, and funds. Tally never sends your data online.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = t.textMuted
+                    )
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 300.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(t.cardAlt)
+                            .border(1.dp, t.divider, RoundedCornerShape(16.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            prompt,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                lineHeight = 18.sp
+                            ),
+                            color = t.text
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        copyToClipboard("Tally Advisor", prompt, "30-day AI prompt copied ✓")
+                        aiAdvisorPromptText = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+                ) {
+                    Icon(
+                        Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Copy Prompt", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { aiAdvisorPromptText = null }) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+
+    // ---------- Dialogs ----------
+
+    if (showCurrencyDialog) {
+        AdaptiveCurrencyDialog(
+            current = settings.currencySpec,
+            onSave = { newSpec ->
+                vm.setCurrencySpec(newSpec)
+                showCurrencyDialog = false
+            },
+            onDismiss = { showCurrencyDialog = false }
+        )
+    }
+
+    if (showSpendCapDialog) {
+        SpendCapEditorDialog(
+            useCap = settings.useMonthlySpendCap,
+            capMinor = settings.monthlySpendCapMinor,
+            onSave = { use, minor ->
+                scope.launch { vm.repo.settings.setMonthlyCap(use, minor) }
+                showSpendCapDialog = false
+            },
+            onDismiss = { showSpendCapDialog = false }
+        )
+    }
+
+    if (showPulseCardDialog) {
+        PulseCardCustomizationDialog(
+            settings = settings,
+            currentHourlyWorthMinor = metrics.hourlyWorthMinor,
+            onSave = { auto, hoursPerMonth, customMinor, showTodaySpend, showHourly, showTodayHrs, showPace, showUnalloc, showSavings, showZeroDays ->
+                scope.launch {
+                    vm.repo.settings.setPulseCardPreferences(
+                        hourlyAuto = auto,
+                        workHoursPerMonth = hoursPerMonth,
+                        customHourlyMinor = customMinor,
+                        showTodaySpend = showTodaySpend,
+                        showHourlyWorth = showHourly,
+                        showTodayHours = showTodayHrs,
+                        showDailyPace = showPace,
+                        showUnallocated = showUnalloc,
+                        showSavingsRate = showSavings,
+                        showZeroSpendDays = showZeroDays,
+                    )
+                }
+                showPulseCardDialog = false
+            },
+            onDismiss = { showPulseCardDialog = false }
+        )
+    }
+
+    if (showCategoriesManager) {
+        val catRows = remember(categories, spec) {
+            categories.map { c ->
+                val sub = buildString {
+                    append(if (c.isEssential) "Essential" else "Lifestyle")
+                    c.monthlyBudgetMinor?.takeIf { it > 0L }?.let {
+                        append(" · ${MoneyFormat.format(it, spec)}/mo")
+                    }
+                }
+                ReorderableRowItem(
+                    id = c.id,
+                    emoji = c.emoji,
+                    title = c.name,
+                    subtitle = sub,
+                )
+            }
+        }
+        ReorderableEntityManagerDialog(
+            title = "Expense Categories",
+            items = catRows,
+            onAdd = { editingCategory = null; showCategoryDialog = true },
+            onEdit = { id ->
+                categories.firstOrNull { it.id == id }?.let {
+                    editingCategory = it
+                    showCategoryDialog = true
+                }
+            },
+            onReorder = { orderedIds -> vm.reorderCategories(orderedIds) },
+            onDismiss = { showCategoriesManager = false }
+        )
+    }
+
+    if (showStreamsManager) {
+        val streamRows = remember(streams) {
+            streams.map { st ->
+                val steps = TallyRepository.parseSplitBlueprint(st.splitBlueprintJson)
+                val sub = if (steps.isEmpty()) {
+                    "100% Unallocated"
+                } else {
+                    "${steps.sumOf { it.percent }}% auto-split (${steps.size} ${if (steps.size == 1) "fund" else "funds"})"
+                }
+                ReorderableRowItem(
+                    id = st.id,
+                    emoji = st.emoji,
+                    title = st.name,
+                    subtitle = sub,
+                )
+            }
+        }
+        ReorderableEntityManagerDialog(
+            title = "Income Streams",
+            items = streamRows,
+            onAdd = { editingStream = null; showStreamDialog = true },
+            onEdit = { id ->
+                streams.firstOrNull { it.id == id }?.let {
+                    editingStream = it
+                    showStreamDialog = true
+                }
+            },
+            onReorder = { orderedIds -> vm.reorderIncomeStreams(orderedIds) },
+            onDismiss = { showStreamsManager = false }
+        )
+    }
+
+    if (showPinSetupDialog) {
+        var pinInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showPinSetupDialog = false },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Set 4-Digit PIN") },
+            text = {
+                OutlinedTextField(
+                    value = pinInput,
+                    onValueChange = { pinInput = it.filter { ch -> ch.isDigit() }.take(4) },
+                    label = { Text("4-digit PIN") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = pinInput.length == 4,
+                    onClick = {
+                        scope.launch { vm.repo.settings.setAppLock(AppLockMode.PIN, pinInput) }
+                        showPinSetupDialog = false
+                        onShowMessage("PIN lock enabled")
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+                ) { Text("Enable PIN", color = Color.White) }
+            },
+            dismissButton = { TextButton(onClick = { showPinSetupDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showCategoryDialog) {
+        CategoryEditorDialog(
+            initial = editingCategory,
+            onSave = { vm.saveCategory(it); showCategoryDialog = false },
+            onArchive = editingCategory?.let { c -> { vm.archiveCategory(c); showCategoryDialog = false } },
+            onDismiss = { showCategoryDialog = false }
+        )
+    }
+
+    if (showStreamDialog) {
+        IncomeStreamDialog(
+            initial = editingStream,
+            funds = funds,
+            onSave = { vm.saveIncomeStream(it); showStreamDialog = false },
+            onArchive = editingStream?.let { st -> { vm.archiveIncomeStream(st); showStreamDialog = false } },
+            onDismiss = { showStreamDialog = false }
+        )
+    }
+
+    if (showRuleDialog) {
+        RecurringRuleDialog(
+            initial = editingRule,
+            accounts = accounts,
+            categories = categories,
+            streams = streams,
+            investments = investments,
+            onSave = {
+                onEnsureNotificationPermission()
+                vm.saveRecurringRule(it)
+                showRuleDialog = false
+            },
+            onDelete = editingRule?.let { r -> { vm.deleteRecurringRule(r); showRuleDialog = false } },
+            onDismiss = { showRuleDialog = false }
+        )
+    }
+
+    pendingRestoreUri?.let { uri ->
+        AlertDialog(
+            onDismissRequest = { pendingRestoreUri = null },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Replace Current Data with Backup?") },
+            text = {
+                Text(
+                    "Restoring this backup will overwrite all current accounts, entries, funds, and investments on this phone. Export a backup first if you want to keep your current data.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = t.textMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingRestoreUri = null
+                        scope.launch {
+                            runCatching {
+                                context.contentResolver.openInputStream(uri)?.use { inp ->
+                                    vm.repo.importZipBundleOrJson(inp)
+                                }
+                                dbReport = vm.repo.auditAndReconcileDatabase()
+                            }.onSuccess { onShowMessage("Backup restored ✓") }
+                                .onFailure { onShowMessage("Restore failed") }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Palette.danger)
+                ) { Text("Restore Backup", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRestoreUri = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showResetAllConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetAllConfirm = false },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Wipe All Data & Start Fresh?") },
+            text = {
+                Text(
+                    "This permanently deletes every entry, account, card, fund, investment, and receipt photo on this phone and returns you to the initial Setup screen.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = t.textMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetAllConfirm = false
+                        onResetAllData()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Palette.danger)
+                ) { Text("Wipe & Start Fresh", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetAllConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showSmsPermissionGuide) {
+        AlertDialog(
+            onDismissRequest = { showSmsPermissionGuide = false },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Allow SMS Permission") },
+            text = {
+                Text(
+                    "To detect future bank & UPI alerts offline, grant SMS permission in App Info.\n\nTip for Android 13+: If the SMS permission is greyed out (" +
+                        "\"Restricted setting\"), tap the ⋮ menu at the top-right of App Info → \"Allow restricted settings\", then enable SMS and flip the toggle here.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = t.textMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showSmsPermissionGuide = false
+                        val intent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null)
+                        )
+                        runCatching { context.startActivity(intent) }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+                ) { Text("Open App Info", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSmsPermissionGuide = false }) { Text("Not Now") }
+            }
+        )
+    }
+
+    if (showMutedSendersDialog) {
+        AlertDialog(
+            onDismissRequest = { showMutedSendersDialog = false },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Muted SMS Senders") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (settings.smsMutedSenders.isEmpty()) {
+                        Text("No muted senders.", style = MaterialTheme.typography.bodyMedium, color = t.textMuted)
+                    } else {
+                        settings.smsMutedSenders.sorted().forEach { core ->
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(core, style = MaterialTheme.typography.titleSmall, color = t.text)
+                                TextButton(onClick = { scope.launch { vm.repo.settings.unmuteSmsSenderCore(core) } }) {
+                                    Text("Unmute", color = t.accentStrong)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showMutedSendersDialog = false }) { Text("Done", color = t.accentStrong) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val t = tally
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(t.accentSoft), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = t.accentStrong, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = t.text)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SettingsCompactToggleRow(
+    icon: ImageVector,
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val t = tally
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(t.accentSoft), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = t.accentStrong, modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(title, style = MaterialTheme.typography.titleSmall, color = t.text, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SettingsCompactRow(
+    icon: ImageVector,
+    title: String,
+    trailingValue: String,
+    onClick: () -> Unit,
+) {
+    val t = tally
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(t.accentSoft), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = t.accentStrong, modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            title,
+            style = MaterialTheme.typography.titleSmall,
+            color = t.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            trailingValue,
+            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+            color = t.textMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.width(4.dp))
+        Icon(Icons.Rounded.ChevronRight, null, tint = t.textFaint, modifier = Modifier.size(18.dp))
+    }
+}
+
+@Composable
+private fun DialogOptionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    val t = tally
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(t.cardAlt)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(t.accentSoft), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = t.accentStrong, modifier = Modifier.size(19.dp))
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = t.text)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+        }
+        Icon(Icons.Rounded.ChevronRight, null, tint = t.textFaint, modifier = Modifier.size(18.dp))
+    }
+}
+
+@Composable
+private fun LedgerDetailRow(label: String, value: String) {
+    val t = tally
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+        Spacer(Modifier.width(12.dp))
+        Text(
+            value,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = t.text
+        )
+    }
+}
+
+private fun formatStorageBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 KB"
+    val kb = bytes / 1024.0
+    return if (kb >= 1024.0) {
+        String.format(java.util.Locale.US, "%.2f MB", kb / 1024.0)
+    } else {
+        String.format(java.util.Locale.US, "%.0f KB", kb.coerceAtLeast(1.0))
+    }
+}
+
+@Composable
+fun SpendCapEditorDialog(
+    useCap: Boolean,
+    capMinor: Long,
+    onSave: (Boolean, Long) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val t = tally
+    val spec = LocalCurrencySpec.current
+    var enabled by remember { mutableStateOf(useCap) }
+    var capStr by remember { mutableStateOf(MoneyFormat.formatPlainInput(capMinor, spec)) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = t.card,
+        shape = RoundedCornerShape(28.dp),
+        title = { Text("Monthly Budget") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Show Monthly Budget Bar", style = MaterialTheme.typography.titleSmall, color = t.text)
+                        Text("Track this month's spending against a target on Home", style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+                    }
+                    Switch(checked = enabled, onCheckedChange = { enabled = it })
+                }
+                if (enabled) {
+                    OutlinedTextField(
+                        value = capStr,
+                        onValueChange = { capStr = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                        label = { Text("Monthly Budget (${spec.symbol.trim()})") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val minor = MoneyFormat.parseInputToMinor(capStr, spec) ?: capMinor
+                    onSave(enabled, minor)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+            ) { Text("Save", color = Color.White) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+private data class ReorderableRowItem(
+    val id: Long,
+    val emoji: String,
+    val title: String,
+    val subtitle: String,
+)
+
+@Composable
+private fun ReorderableEntityManagerDialog(
+    title: String,
+    items: List<ReorderableRowItem>,
+    onAdd: () -> Unit,
+    onEdit: (Long) -> Unit,
+    onReorder: (List<Long>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val t = tally
+    val haptic = LocalHapticFeedback.current
+    val hapticsEnabled = LocalHapticsEnabled.current
+    var localItems by remember { mutableStateOf(items) }
+    var isDraggingAny by remember { mutableStateOf(false) }
+
+    LaunchedEffect(items, isDraggingAny) {
+        if (!isDraggingAny) {
+            localItems = items
+        }
+    }
+
+    val listState = rememberLazyListState()
+    val reorderState = rememberReorderableLazyListState(lazyListState = listState) { from, to ->
+        val fromIdx = localItems.indexOfFirst { it.id == from.key }
+        val toIdx = localItems.indexOfFirst { it.id == to.key }
+        if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
+            localItems = localItems.toMutableList().apply { add(toIdx, removeAt(fromIdx)) }
+            if (hapticsEnabled) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = t.card,
+        shape = RoundedCornerShape(28.dp),
+        title = {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(title, modifier = Modifier.weight(1f))
+                TextButton(onClick = onAdd) {
+                    Text("+ Add", color = t.accentStrong, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Tap any item to edit · Hold & drag (or grab ≡) to rearrange everywhere in Tally",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = t.textMuted
+                )
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 390.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(localItems, key = { it.id }) { item ->
+                        ReorderableItem(state = reorderState, key = item.id) { isDragging ->
+                            val rowBg = if (isDragging) t.accentSoft else t.cardAlt
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .graphicsLayer {
+                                        scaleX = if (isDragging) 1.02f else 1f
+                                        scaleY = if (isDragging) 1.02f else 1f
+                                    }
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(rowBg)
+                                    .then(
+                                        if (isDragging) Modifier.border(1.5.dp, t.accentStrong, RoundedCornerShape(18.dp))
+                                        else Modifier
+                                    )
+                                    .clickable { onEdit(item.id) }
+                                    .longPressDraggableHandle(
+                                        onDragStarted = {
+                                            isDraggingAny = true
+                                            if (hapticsEnabled) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            }
+                                        },
+                                        onDragStopped = {
+                                            isDraggingAny = false
+                                            onReorder(localItems.map { it.id })
+                                        }
+                                    )
+                                    .padding(start = 12.dp, end = 6.dp, top = 9.dp, bottom = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(t.card),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(item.emoji, fontSize = 17.sp)
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        item.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = t.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        item.subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = t.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Box(
+                                    Modifier
+                                        .size(36.dp)
+                                        .draggableHandle(
+                                            onDragStarted = {
+                                                isDraggingAny = true
+                                                if (hapticsEnabled) {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                }
+                                            },
+                                            onDragStopped = {
+                                                isDraggingAny = false
+                                                onReorder(localItems.map { it.id })
+                                            }
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.DragIndicator,
+                                        contentDescription = "Drag to reorder",
+                                        tint = if (isDragging) t.accentStrong else t.textMuted,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+            ) { Text("Done", color = Color.White) }
+        }
+    )
+}
+
+@Composable
+fun PulseCardCustomizationDialog(
+    settings: AppSettings,
+    currentHourlyWorthMinor: Long,
+    onSave: (
+        hourlyAuto: Boolean,
+        workHoursPerMonth: Int,
+        customHourlyMinor: Long,
+        showTodaySpend: Boolean,
+        showHourlyWorth: Boolean,
+        showTodayHours: Boolean,
+        showDailyPace: Boolean,
+        showUnallocated: Boolean,
+        showSavingsRate: Boolean,
+        showZeroSpendDays: Boolean,
+    ) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val t = tally
+    val spec = LocalCurrencySpec.current
+
+    var hourlyAuto by remember { mutableStateOf(settings.hourlyWorthAuto) }
+    var workHoursStr by remember { mutableStateOf(settings.hourlyWorthWorkHoursPerMonth.toString()) }
+    var customHourlyStr by remember {
+        mutableStateOf(MoneyFormat.formatPlainInput(settings.hourlyWorthCustomMinor, spec))
+    }
+
+    var showTodaySpend by remember { mutableStateOf(settings.pulseShowTodaySpend) }
+    var showHourlyWorth by remember { mutableStateOf(settings.pulseShowHourlyWorth) }
+    var showTodayHours by remember { mutableStateOf(settings.pulseShowTodayHours) }
+    var showDailyPace by remember { mutableStateOf(settings.pulseShowDailyPace) }
+    var showUnallocated by remember { mutableStateOf(settings.pulseShowUnallocated) }
+    var showSavingsRate by remember { mutableStateOf(settings.pulseShowSavingsRate) }
+    var showZeroSpendDays by remember { mutableStateOf(settings.pulseShowZeroSpendDays) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = t.card,
+        shape = RoundedCornerShape(28.dp),
+        title = { Text("Home Card Insights") },
+        text = {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(t.cardAlt)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        "⏱ Your Hourly Worth",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = t.text
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SelectChip("Auto from Income", hourlyAuto) { hourlyAuto = true }
+                        SelectChip("Custom Rate", !hourlyAuto) { hourlyAuto = false }
+                    }
+                    if (hourlyAuto) {
+                        OutlinedTextField(
+                            value = workHoursStr,
+                            onValueChange = { workHoursStr = it.filter { ch -> ch.isDigit() }.take(3) },
+                            label = { Text("Working hours / month (e.g. 160)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            if (settings.hourlyWorthAuto && currentHourlyWorthMinor > 0L) {
+                                "Current auto worth: ~${fmtMoney(currentHourlyWorthMinor)} / hr (from 30-day / monthly income)"
+                            } else {
+                                "Derived automatically from your monthly / 30-day income ÷ working hours"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = t.textMuted
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = customHourlyStr,
+                            onValueChange = { customHourlyStr = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                            label = { Text("Your hour is worth (${spec.symbol.trim()})") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                Text(
+                    "Choose what appears on your Pulse card",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = t.textMuted
+                )
+
+                CompactInsightToggleRow(
+                    emoji = "📅",
+                    title = "Today's spend badge",
+                    subtitle = "Today · ${spec.symbol.trim()}X pill next to monthly spend",
+                    checked = showTodaySpend,
+                    onCheckedChange = { showTodaySpend = it }
+                )
+                CompactInsightToggleRow(
+                    emoji = "⏱",
+                    title = "Hourly worth vibe",
+                    subtitle = "Your hour ≈ ${spec.symbol.trim()}500 sub-line",
+                    checked = showHourlyWorth,
+                    onCheckedChange = { showHourlyWorth = it }
+                )
+                CompactInsightToggleRow(
+                    emoji = "⏳",
+                    title = "Today's spend in hours",
+                    subtitle = "Today ≈ 1.4 hrs time-cost of today's spend",
+                    checked = showTodayHours,
+                    onCheckedChange = { showTodayHours = it }
+                )
+                CompactInsightToggleRow(
+                    emoji = "🎯",
+                    title = "Daily budget pace",
+                    subtitle = "${spec.symbol.trim()}X/day left for rest of month",
+                    checked = showDailyPace,
+                    onCheckedChange = { showDailyPace = it }
+                )
+                CompactInsightToggleRow(
+                    emoji = "💧",
+                    title = "Unallocated cash",
+                    subtitle = "Liquid cash free after goals & card bills",
+                    checked = showUnallocated,
+                    onCheckedChange = { showUnallocated = it }
+                )
+                CompactInsightToggleRow(
+                    emoji = "🌱",
+                    title = "Savings rate",
+                    subtitle = "Routine monthly savings & invest %",
+                    checked = showSavingsRate,
+                    onCheckedChange = { showSavingsRate = it }
+                )
+                CompactInsightToggleRow(
+                    emoji = "✨",
+                    title = "Zero-spend days",
+                    subtitle = "Count of mindful ${spec.symbol.trim()}0 spend days this month",
+                    checked = showZeroSpendDays,
+                    onCheckedChange = { showZeroSpendDays = it }
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val parsedHours = (workHoursStr.toIntOrNull() ?: settings.hourlyWorthWorkHoursPerMonth).coerceIn(1, 744)
+                    val parsedCustom = MoneyFormat.parseInputToMinor(customHourlyStr, spec) ?: settings.hourlyWorthCustomMinor
+                    onSave(
+                        hourlyAuto,
+                        parsedHours,
+                        parsedCustom,
+                        showTodaySpend,
+                        showHourlyWorth,
+                        showTodayHours,
+                        showDailyPace,
+                        showUnallocated,
+                        showSavingsRate,
+                        showZeroSpendDays,
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+            ) { Text("Save", color = Color.White) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun CompactInsightToggleRow(
+    emoji: String,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val t = tally
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(t.accentSoft),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(emoji, fontSize = 15.sp)
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = t.text)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun AdaptiveCurrencyDialog(
+    current: CurrencySpec,
+    onSave: (CurrencySpec) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val t = tally
+    var code by remember { mutableStateOf(current.code) }
+    var symbol by remember { mutableStateOf(current.symbol) }
+    var minorDigits by remember { mutableIntStateOf(current.minorDigits) }
+    var grouping by remember { mutableStateOf(current.grouping) }
+    var prefix by remember { mutableStateOf(current.symbolPrefix) }
+
+    val safeCode = code.trim().ifBlank { current.code }
+    val safeSymbol = symbol.takeIf { it.isNotBlank() } ?: current.symbol
+    val previewSpec = CurrencySpec(safeCode, safeCode, safeSymbol, minorDigits, grouping, prefix)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = t.card,
+        shape = RoundedCornerShape(28.dp),
+        title = { Text("Adaptive Currency & Grouping") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CurrencySpec.presets.forEach { p ->
+                        SelectChip("${p.symbol.trim()} ${p.code}", code == p.code) {
+                            code = p.code
+                            symbol = p.symbol
+                            minorDigits = p.minorDigits
+                            grouping = p.grouping
+                            prefix = p.symbolPrefix
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = code,
+                        onValueChange = { code = it.uppercase().take(5) },
+                        label = { Text("ISO Code") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = symbol,
+                        onValueChange = { symbol = it.take(5) },
+                        label = { Text("Symbol") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SelectChip("Indian (1,85,000)", grouping == GroupingStyle.INDIAN) { grouping = GroupingStyle.INDIAN }
+                    SelectChip("Standard (185,000)", grouping == GroupingStyle.INTERNATIONAL) { grouping = GroupingStyle.INTERNATIONAL }
+                }
+                Text(
+                    "Live Preview: ${MoneyFormat.format(1_85_000L * previewSpec.scaleFactor, previewSpec)}",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = t.accentStrong
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(previewSpec) },
+                colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+            ) { Text("Apply Instantly", color = Color.White) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun CategoryEditorDialog(
+    initial: Category?,
+    onSave: (Category) -> Unit,
+    onArchive: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    val t = tally
+    val spec = LocalCurrencySpec.current
+    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
+    var emoji by remember { mutableStateOf(initial?.emoji ?: "🍜") }
+    var isEssential by remember { mutableStateOf(initial?.isEssential ?: true) }
+    var budgetStr by remember {
+        mutableStateOf(
+            initial?.monthlyBudgetMinor
+                ?.takeIf { it > 0L }
+                ?.let { MoneyFormat.formatPlainInput(it, spec) }
+                .orEmpty()
+        )
+    }
+    var colorIdx by remember { mutableIntStateOf(initial?.colorIndex ?: 3) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = t.card,
+        shape = RoundedCornerShape(28.dp),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (initial == null) "New Category" else "Edit ${initial.name}", modifier = Modifier.weight(1f))
+                if (onArchive != null) ConfirmDeleteButton(onConfirmDelete = onArchive)
+            }
+        },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = emoji, onValueChange = { emoji = it.take(4) }, label = { Text("Icon") }, singleLine = true, modifier = Modifier.width(68.dp))
+                    OutlinedTextField(value = name, onValueChange = { name = it.take(28) }, label = { Text("Name") }, singleLine = true, modifier = Modifier.weight(1f))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Essential Expense?", style = MaterialTheme.typography.titleSmall, color = t.text)
+                        Text("Included in Emergency Fund runway baseline (off = Lifestyle)", style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+                    }
+                    Switch(checked = isEssential, onCheckedChange = { isEssential = it })
+                }
+                OutlinedTextField(
+                    value = budgetStr,
+                    onValueChange = { budgetStr = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                    label = { Text("Optional Monthly Soft Budget (${spec.symbol.trim()})") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    (1..6).forEach { idx ->
+                        Box(
+                            Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(Palette.vivid[idx])
+                                .border(if (colorIdx == idx) 2.5.dp else 0.dp, t.text, CircleShape)
+                                .clickable { colorIdx = idx }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val clean = name.trim().ifBlank { "Category" }
+                    onSave(
+                        (initial ?: Category(name = clean)).copy(
+                            name = clean,
+                            emoji = emoji.ifBlank { "🏷️" },
+                            colorIndex = colorIdx,
+                            isEssential = isEssential,
+                            monthlyBudgetMinor = MoneyFormat.parseInputToMinor(budgetStr, spec)?.takeIf { it > 0L },
+                        )
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+            ) { Text("Save", color = Color.White) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RecurringRuleDialog(
+    initial: RecurringRule?,
+    accounts: List<Account>,
+    categories: List<Category>,
+    streams: List<IncomeStream>,
+    investments: List<Investment>,
+    onSave: (RecurringRule) -> Unit,
+    onDelete: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    val t = tally
+    val spec = LocalCurrencySpec.current
+    var entryType by remember { mutableStateOf(initial?.entryType ?: EntryType.EXPENSE) }
+    var title by remember { mutableStateOf(initial?.title.orEmpty()) }
+    var amtStr by remember {
+        mutableStateOf(
+            initial?.amountMinor
+                ?.takeIf { it > 0L }
+                ?.let { MoneyFormat.formatPlainInput(it, spec) }
+                .orEmpty()
+        )
+    }
+    var freq by remember { mutableStateOf(initial?.frequency ?: "MONTHLY") }
+
+    val liquidAccounts = remember(accounts) { accounts.filter { it.kind != AccountKind.CREDIT_CARD } }
+    val validAccounts = if (entryType == EntryType.EXPENSE) accounts else liquidAccounts.ifEmpty { accounts }
+
+    var accId by remember(entryType) {
+        val prev = initial?.accountId
+        mutableStateOf(
+            if (prev != null && validAccounts.any { it.id == prev }) prev
+            else validAccounts.firstOrNull()?.id
+        )
+    }
+    var catId by remember { mutableStateOf(initial?.categoryId ?: categories.firstOrNull()?.id) }
+    var invId by remember { mutableStateOf(initial?.investmentId ?: investments.firstOrNull()?.id) }
+    var streamId by remember { mutableStateOf(initial?.incomeStreamId ?: streams.firstOrNull()?.id) }
+
+    var nextEpochDay by remember {
+        mutableLongStateOf(initial?.nextEpochDay ?: (Dates.todayEpochDay() + 7L))
+    }
+    var showDatePicker by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = t.card,
+        shape = RoundedCornerShape(28.dp),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (initial == null) "New Recurring Reminder" else "Edit ${initial.title}",
+                    modifier = Modifier.weight(1f)
+                )
+                if (onDelete != null) ConfirmDeleteButton(onConfirmDelete = onDelete)
+            }
+        },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // 1. Type Selector: Bill (Expense) · SIP (Invest) · Income
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SelectChip("💸 Bill", entryType == EntryType.EXPENSE) { entryType = EntryType.EXPENSE }
+                    SelectChip("📈 SIP (Invest)", entryType == EntryType.INVEST_BUY) { entryType = EntryType.INVEST_BUY }
+                    SelectChip("💰 Income", entryType == EntryType.INCOME) { entryType = EntryType.INCOME }
+                }
+
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it.take(36) },
+                    label = {
+                        Text(
+                            when (entryType) {
+                                EntryType.INVEST_BUY -> "Title (e.g. Nifty 50 SIP)"
+                                EntryType.INCOME -> "Title (e.g. Monthly Salary)"
+                                else -> "Title (e.g. Broadband, Rent)"
+                            }
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = amtStr,
+                    onValueChange = { amtStr = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                    label = { Text("Amount (${spec.symbol.trim()})") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // 2. Next Due Date (Calendar Picker) & Frequency
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(t.cardAlt)
+                        .clickable { showDatePicker = true }
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("📅 Next due date", style = MaterialTheme.typography.bodySmall, color = t.textMuted, modifier = Modifier.weight(1f))
+                    Text(
+                        Dates.formatDayLabel(nextEpochDay),
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = t.accentStrong
+                    )
+                }
+
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("MONTHLY", "WEEKLY", "YEARLY").forEach { f ->
+                        SelectChip(f.lowercase().replaceFirstChar { it.uppercase() }, freq == f) { freq = f }
+                    }
+                }
+
+                // 3. Matching Target (Category / Investment / Stream)
+                when (entryType) {
+                    EntryType.EXPENSE -> {
+                        if (categories.isNotEmpty()) {
+                            Text("Category", style = MaterialTheme.typography.labelMedium, color = t.textMuted)
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                categories.forEach { c ->
+                                    SelectChip("${c.emoji} ${c.name}", catId == c.id) { catId = c.id }
+                                }
+                            }
+                        }
+                    }
+                    EntryType.INVEST_BUY -> {
+                        Text("Investment Bucket", style = MaterialTheme.typography.labelMedium, color = t.textMuted)
+                        if (investments.isEmpty()) {
+                            Text("Create an Investment on the Vaults tab first so SIPs track into your portfolio.", style = MaterialTheme.typography.bodySmall, color = Palette.warning)
+                        } else {
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                investments.forEach { inv ->
+                                    SelectChip("${inv.emoji} ${inv.name}", invId == inv.id) { invId = inv.id }
+                                }
+                            }
+                        }
+                    }
+                    EntryType.INCOME -> {
+                        if (streams.isNotEmpty()) {
+                            Text("Income Stream", style = MaterialTheme.typography.labelMedium, color = t.textMuted)
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                streams.forEach { st ->
+                                    SelectChip("${st.emoji} ${st.name}", streamId == st.id) { streamId = st.id }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Account / Card Picker
+                if (validAccounts.isNotEmpty()) {
+                    Text(
+                        if (entryType == EntryType.INCOME) "Deposit To" else "Pay From",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = t.textMuted
+                    )
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        validAccounts.forEach { a ->
+                            SelectChip("${a.emoji} ${a.name}", accId == a.id) { accId = a.id }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val canSave = (MoneyFormat.parseInputToMinor(amtStr, spec) ?: 0L) > 0L &&
+                (entryType != EntryType.INVEST_BUY || invId != null)
+            Button(
+                enabled = canSave,
+                onClick = {
+                    val minor = MoneyFormat.parseInputToMinor(amtStr, spec) ?: return@Button
+                    val fallbackTitle = when (entryType) {
+                        EntryType.INVEST_BUY -> "Recurring SIP"
+                        EntryType.INCOME -> "Recurring Income"
+                        else -> "Recurring Bill"
+                    }
+                    val cleanTitle = title.trim().ifBlank { fallbackTitle }
+                    onSave(
+                        (initial ?: RecurringRule(title = cleanTitle, amountMinor = minor, nextEpochDay = nextEpochDay)).copy(
+                            title = cleanTitle,
+                            entryType = entryType,
+                            amountMinor = minor,
+                            frequency = freq,
+                            nextEpochDay = nextEpochDay,
+                            accountId = accId,
+                            categoryId = if (entryType == EntryType.EXPENSE) catId else null,
+                            investmentId = if (entryType == EntryType.INVEST_BUY) invId else null,
+                            incomeStreamId = if (entryType == EntryType.INCOME) streamId else null,
+                        )
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+            ) { Text("Save Reminder", color = Color.White) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+
+    if (showDatePicker) {
+        val initialMillis = remember(nextEpochDay) {
+            LocalDate.ofEpochDay(nextEpochDay).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+        }
+        val pickerState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pickerState.selectedDateMillis?.let { millis ->
+                            nextEpochDay = Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate().toEpochDay()
+                        }
+                        showDatePicker = false
+                    }
+                ) { Text("OK", color = t.accentStrong) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = pickerState)
+        }
+    }
+}
