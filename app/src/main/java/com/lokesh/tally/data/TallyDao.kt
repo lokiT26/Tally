@@ -203,6 +203,12 @@ interface TallyDao {
     @Query("DELETE FROM ledger_entries WHERE id = :id")
     suspend fun deleteEntryById(id: Long)
 
+    @Query("SELECT * FROM ledger_entries WHERE type = 'FUND_ALLOCATION' AND referenceId = :refId")
+    suspend fun getLinkedFundAllocations(refId: String): List<LedgerEntry>
+
+    @Query("DELETE FROM ledger_entries WHERE type = 'FUND_ALLOCATION' AND referenceId = :refId")
+    suspend fun deleteLinkedFundAllocations(refId: String)
+
     @Query("DELETE FROM entry_line_items WHERE entryId = :entryId")
     suspend fun deleteLineItemsForEntry(entryId: Long)
 

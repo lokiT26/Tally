@@ -1,10 +1,12 @@
 package com.lokesh.tally.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -15,6 +17,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -84,7 +87,6 @@ fun SmsReviewSheet(
 ) {
     val t = tally
     val spec = LocalCurrencySpec.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val accountsById = remember(accounts) { accounts.associateBy { it.id } }
     val categoriesById = remember(categories) { categories.associateBy { it.id } }
@@ -111,35 +113,44 @@ fun SmsReviewSheet(
     var pendingCreateInvReq by remember { mutableStateOf<SmsNewInvestmentRequest?>(null) }
     var pendingCreatePersonItemId by remember { mutableStateOf<Long?>(null) }
 
-    // Auto-close sheet once user finishes reviewing everything
+    // Auto-close page once user finishes reviewing everything
     LaunchedEffect(pendingItems.size) {
         if (pendingItems.isEmpty()) {
             onDismissSheet()
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismissSheet,
-        sheetState = sheetState,
-        containerColor = t.bg,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = t.textFaint) },
+    BackHandler { onDismissSheet() }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(t.bg)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {}
     ) {
         Column(
             Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
+                .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 18.dp)
-                .padding(bottom = 16.dp)
+                .imePadding()
         ) {
             Row(
-                Modifier.fillMaxWidth(),
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 6.dp, end = 14.dp, top = 8.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                IconButton(onClick = onDismissSheet) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = t.text)
+                }
                 Column(Modifier.weight(1f)) {
                     Text(
                         "SMS Review & Confirm",
-                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                         color = t.text
                     )
                     Text(
@@ -148,18 +159,28 @@ fun SmsReviewSheet(
                         color = t.textMuted
                     )
                 }
-                IconButton(onClick = onDismissSheet) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close", tint = t.textMuted)
+                if (pendingItems.isNotEmpty()) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(t.card)
+                            .border(1.dp, t.divider, RoundedCornerShape(50))
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            "${pendingItems.size}",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = t.textMuted,
+                        )
+                    }
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
-
             LazyColumn(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .heightIn(max = 520.dp),
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 items(pendingItems, key = { "sms_${it.id}" }) { item ->
@@ -265,22 +286,34 @@ fun SmsReviewSheet(
             }
 
             if (readyItems.size >= 2) {
-                Spacer(Modifier.height(14.dp))
-                Button(
-                    onClick = { onConfirmAllReady(readyItems) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp),
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+                Surface(
+                    color = t.card,
+                    tonalElevation = 0.dp,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Icon(Icons.Rounded.DoneAll, contentDescription = null, tint = Color.White, modifier = Modifier.size(19.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "Confirm All Ready (${readyItems.size})",
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                        color = Color.White
-                    )
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 12.dp)
+                    ) {
+                        Button(
+                            onClick = { onConfirmAllReady(readyItems) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+                        ) {
+                            Icon(Icons.Rounded.DoneAll, contentDescription = null, tint = Color.White, modifier = Modifier.size(19.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Confirm All Ready (${readyItems.size})",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = Color.White
+                            )
+                        }
+                    }
                 }
             }
         }

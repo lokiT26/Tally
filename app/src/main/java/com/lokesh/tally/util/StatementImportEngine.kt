@@ -36,6 +36,11 @@ data class StatementBalanceCheck(
     val isExactMatch: Boolean,
 )
 
+data class StatementRowSplit(
+    val personId: Long,
+    val amountMinor: Long,
+)
+
 data class PreparedStatementRow(
     val rowIndex: Int,
     val rawRow: RawStatementRow,
@@ -53,6 +58,7 @@ data class PreparedStatementRow(
     val suggestedEmiLoanId: Long? = null,
     val suggestedPersonId: Long? = null,
     val suggestedTimelineId: Long? = null,
+    val splits: List<StatementRowSplit> = emptyList(),
     val selfTransferInstitutionHint: String = "",
     val duplicateStatus: StatementDuplicateStatus = StatementDuplicateStatus.NONE,
     val matchedExistingEntryId: Long? = null,
@@ -614,23 +620,16 @@ object StatementImportEngine {
             parseNarration(r.rawNarration, r.isCredit, isCardStatement)
         }
 
-        // Index debits in the current statement by normalized known retail brand for same-merchant reversal detection
-        val stmtDebitsByBrand = mutableMapOf<String, MutableList<RawStatementRow>>()
-        for (idx in filteredRawRows.indices) {
-            val r = filteredRawRows[idx]
-            val narr = parsedNarrations[idx]
-            if (!r.isCredit && narr.cleanCounterparty.isNotBlank()) {
-                val brandKey = narr.cleanCounterparty.lowercase(Locale.ENGLISH)
-                if (IndianSmsEngine.matchesKnownRetailMerchant(brandKey) || brandKey in knownSmallCreditRefundBrands) {
-                    stmtDebitsByBrand.getOrPut(brandKey) { mutableListOf() }.add(r)
-                }
-            }
-        }
-
         val activeInvIds = activeInvestments.map { it.id }.toSet()
         val activeLoanIds = activeLoans.map { it.id }.toSet()
 
-        val classifiedRows = filteredRawRows.mapIndexed { idx, row ->
+        // 2-Pass classification: classify all debit / non-credit rows FIRST so credit refund rows
+        // can inherit the exact resolved Category of matching debits in the same PDF statement.
+        val classifiedArray = arrayOfNulls<PreparedStatementRow>(filteredRawRows.size)
+        val sameStatementDebits = mutableListOf<PreparedStatementRow>()
+
+        fun classifyRowAt(idx: Int): PreparedStatementRow {
+            val row = filteredRawRows[idx]
             val narr = parsedNarrations[idx]
             val cleanRef = normalizeStmtReference(row.referenceId)
             val probeLower = narr.classificationProbe.lowercase(Locale.ENGLISH)
@@ -771,16 +770,18 @@ object StatementImportEngine {
                     } else {
                         detectedType = EntryType.INCOME
                         val isSmallKnownBrandReversal = row.amountMinor <= 10_00L && isKnownRefundBrand(narr.cleanCounterparty)
-                        val matchesPriorRetailDebit = !isCardStatement && matchesRecentRetailDebit(
-                            row = row,
-                            brand = narr.cleanCounterparty,
-                            stmtDebitsByBrand = stmtDebitsByBrand,
+                        val priorMatch = findMatchingPriorDebitForRefund(
+                            creditRow = row,
+                            vpaHandle = narr.vpaHandle,
+                            cleanCounterparty = narr.cleanCounterparty,
+                            sameStatementDebits = sameStatementDebits,
                             pastEntries = pastEntriesNewestFirst,
+                            isCardStatement = isCardStatement,
                         )
                         val isRefundMode = isCardStatement ||
                             narr.isRefundSignal ||
                             isSmallKnownBrandReversal ||
-                            matchesPriorRetailDebit
+                            priorMatch.hasPriorDebitMatch
 
                         if (isRefundMode) {
                             // 5a. Refund / Cashback / Card Adjustment (excluded from Earned Income!)
@@ -795,11 +796,11 @@ object StatementImportEngine {
                                 isCardStatement -> "Card Refund / Reversal"
                                 else -> "UPI Reversal / Refund"
                             }
-                            suggestedCategoryId = IndianSmsEngine.suggestRefundCategoryId(
-                                merchant = narr.cleanCounterparty,
-                                title = suggestedTitle,
-                                rawBody = narr.classificationProbe,
-                                categories = activeCategories,
+                            suggestedCategoryId = resolveStatementRefundCategoryId(
+                                narr = narr,
+                                suggestedTitle = suggestedTitle,
+                                priorMatch = priorMatch,
+                                activeCategories = activeCategories,
                                 pastEntries = pastEntriesNewestFirst,
                             )
                         } else {
@@ -851,7 +852,7 @@ object StatementImportEngine {
                 }
             } else null
 
-            PreparedStatementRow(
+            return PreparedStatementRow(
                 rowIndex = row.rowIndex,
                 rawRow = row,
                 selected = true,
@@ -870,6 +871,24 @@ object StatementImportEngine {
                 selfTransferInstitutionHint = selfTransferHint,
             )
         }
+
+        // Pass 1: Debits
+        for (idx in filteredRawRows.indices) {
+            if (!filteredRawRows[idx].isCredit) {
+                val prepared = classifyRowAt(idx)
+                classifiedArray[idx] = prepared
+                if (prepared.detectedType == EntryType.EXPENSE) {
+                    sameStatementDebits.add(prepared)
+                }
+            }
+        }
+        // Pass 2: Credits (can now match prior same-statement debits and inherit their exact category!)
+        for (idx in filteredRawRows.indices) {
+            if (filteredRawRows[idx].isCredit) {
+                classifiedArray[idx] = classifyRowAt(idx)
+            }
+        }
+        val classifiedRows = classifiedArray.filterNotNull()
 
         // Run 5-Rule 1-to-1 Deduplication Engine
         val dedupedRows = applyFiveRuleDeduplication(
@@ -1096,6 +1115,114 @@ object StatementImportEngine {
             differenceMinor = diff,
             isExactMatch = diff == 0L,
         )
+    }
+
+    /**
+     * Re-evaluates duplicate status on a resumed saved statement draft against current ledger entries
+     * while preserving ALL user edits (title, type, category, stream, trip, investment, loan, person, account).
+     * Automatically unselects any row that newly became a duplicate since the draft was saved.
+     */
+    fun refreshDraftDuplicates(
+        draftRows: List<PreparedStatementRow>,
+        statementAccountId: Long?,
+        isCardStatement: Boolean,
+        activeCards: List<Account>,
+        existingEntries: List<LedgerEntry>,
+    ): List<PreparedStatementRow> {
+        if (draftRows.isEmpty()) return emptyList()
+        val cleared = draftRows.map { r ->
+            r.copy(
+                duplicateStatus = StatementDuplicateStatus.NONE,
+                matchedExistingEntryId = null,
+                matchedExistingTitle = null,
+                matchedExistingEpochDay = null,
+            )
+        }
+        val fresh = applyFiveRuleDeduplication(
+            rows = cleared,
+            existingEntries = existingEntries,
+            statementAccountId = statementAccountId,
+            isCardStatement = isCardStatement,
+            activeCards = activeCards,
+        )
+        return draftRows.mapIndexed { idx, original ->
+            val checked = fresh[idx]
+            val newlyDup = original.duplicateStatus == StatementDuplicateStatus.NONE &&
+                checked.duplicateStatus != StatementDuplicateStatus.NONE
+            original.copy(
+                selected = if (newlyDup) false else original.selected,
+                duplicateStatus = checked.duplicateStatus,
+                matchedExistingEntryId = checked.matchedExistingEntryId,
+                matchedExistingTitle = checked.matchedExistingTitle,
+                matchedExistingEpochDay = checked.matchedExistingEpochDay,
+            )
+        }
+    }
+
+    /**
+     * Computes exact signed balance deltas per account that committing [selectedRows] would apply
+     * under Tally's deterministic `reconcileAllBalancesInternal()` math.
+     * For liquid accounts: positive = cash increases.
+     * For credit cards: positive = owed debt increases (negative = reduces bill / adds credit surplus).
+     */
+    fun computeSelectedAccountDeltas(
+        statementAccountId: Long,
+        selectedRows: List<PreparedStatementRow>,
+        accountsById: Map<Long, Account>,
+    ): Map<Long, Long> {
+        val deltas = LinkedHashMap<Long, Long>()
+        for (r in selectedRows) {
+            if (!r.selected || r.rawRow.amountMinor <= 0L) continue
+            val rowAccount = r.accountId ?: statementAccountId
+            val legs = TallyRepository.entryDirectionLegs(r.detectedType, rowAccount, r.targetAccountId)
+            for ((isCreditLeg, accId) in legs) {
+                val acc = accountsById[accId] ?: continue
+                val signed = signedAccountDelta(AccountKind.isLiquid(acc.kind), isCreditLeg, r.rawRow.amountMinor)
+                val next = (deltas[acc.id] ?: 0L) + signed
+                if (next == 0L) deltas.remove(acc.id) else deltas[acc.id] = next
+            }
+        }
+        return deltas
+    }
+
+    /**
+     * Smart auto-default for the Statement Review "Balance Effect" selector:
+     * - Returns `false` (`Update balance`) when importing selected rows matches the statement closing balance,
+     *   or when adding catch-up rows newer than the user's last balance adjustment.
+     * - Returns `true` (`Keep current balance`) when the statement is a historical backfill on/before the
+     *   user's explicit Vaults balance adjustment day or strictly before the account's earliest logged entry.
+     */
+    fun shouldDefaultKeepCurrentBalance(
+        statement: ParsedPdfStatement,
+        targetAccount: Account?,
+        rows: List<PreparedStatementRow>,
+        existingEntries: List<LedgerEntry>,
+        balanceCheck: StatementBalanceCheck?,
+        lastBalanceAdjustedEpochDay: Long?,
+        todayEpochDay: Long = Dates.todayEpochDay(),
+        isNewlyCreatedInStatement: Boolean = false,
+    ): Boolean {
+        if (targetAccount == null) return false
+        if (isNewlyCreatedInStatement) return false
+        if (balanceCheck?.isExactMatch == true) return false
+        val selectedRows = rows.filter { it.selected }
+        if (selectedRows.isEmpty()) return false
+
+        val selectedMaxDay = selectedRows.maxOf { it.rawRow.epochDay }
+        if (lastBalanceAdjustedEpochDay != null && selectedMaxDay <= lastBalanceAdjustedEpochDay) {
+            return true
+        }
+        val accountEntries = existingEntries.filter {
+            it.accountId == targetAccount.id || it.targetAccountId == targetAccount.id
+        }
+        val earliestEntryDay = accountEntries.minOfOrNull { it.epochDay }
+        if (earliestEntryDay != null && selectedMaxDay < earliestEntryDay) {
+            return true
+        }
+        if (accountEntries.isEmpty() && targetAccount.openingBalanceMinor != 0L && selectedMaxDay < todayEpochDay) {
+            return true
+        }
+        return false
     }
 
     private fun signedAccountDelta(isLiquid: Boolean, isCredit: Boolean, amountMinor: Long): Long {
@@ -1355,30 +1482,114 @@ object StatementImportEngine {
             knownSmallCreditRefundBrands.any { brand -> lower.startsWith("$brand ") || lower == brand }
     }
 
-    private fun matchesRecentRetailDebit(
-        row: RawStatementRow,
-        brand: String,
-        stmtDebitsByBrand: Map<String, List<RawStatementRow>>,
+    private data class PriorRefundDebitMatch(
+        val sameStatementDebit: PreparedStatementRow? = null,
+        val pastExpenseEntry: LedgerEntry? = null,
+    ) {
+        val hasPriorDebitMatch: Boolean
+            get() = sameStatementDebit != null || pastExpenseEntry != null
+    }
+
+    private fun findMatchingPriorDebitForRefund(
+        creditRow: RawStatementRow,
+        vpaHandle: String,
+        cleanCounterparty: String,
+        sameStatementDebits: List<PreparedStatementRow>,
         pastEntries: List<LedgerEntry>,
-    ): Boolean {
-        val lower = brand.trim().lowercase(Locale.ENGLISH)
-        if (lower.isEmpty()) return false
-        if (!IndianSmsEngine.matchesKnownRetailMerchant(lower) && !isKnownRefundBrand(lower)) return false
+        isCardStatement: Boolean,
+    ): PriorRefundDebitMatch {
+        val vpaLower = vpaHandle.trim().lowercase(Locale.ENGLISH)
+        val partyLower = cleanCounterparty.trim().lowercase(Locale.ENGLISH)
+        val hasVpa = vpaLower.length >= 4
+        val hasParty = partyLower.length >= 3
+        if (!hasVpa && !hasParty) return PriorRefundDebitMatch()
 
-        val sameStmtHit = stmtDebitsByBrand[lower]?.any { d ->
-            val delta = row.epochDay - d.epochDay
-            delta in 0L..7L && row.amountMinor <= d.amountMinor
-        } == true
-        if (sameStmtHit) return true
+        val isRetailOrRefundBrand = hasParty && (
+            IndianSmsEngine.matchesKnownRetailMerchant(partyLower) || isKnownRefundBrand(partyLower)
+            )
+        val allowGeneralPartyMatch = !isCardStatement && hasParty && partyLower.length >= 4
 
-        return pastEntries.any { e ->
-            if (e.type != EntryType.EXPENSE) return@any false
-            val delta = row.epochDay - e.epochDay
-            if (delta !in 0L..7L || row.amountMinor > e.amountMinor) return@any false
-            e.title.contains(lower, ignoreCase = true) ||
-                e.merchantOrPerson.contains(lower, ignoreCase = true) ||
-                e.searchableText.contains(lower, ignoreCase = true)
+        // Priority 1: Matching debit inside the SAME PDF statement (0..30 days earlier, refund <= debit)
+        val stmtHit = sameStatementDebits.firstOrNull { d ->
+            val delta = creditRow.epochDay - d.rawRow.epochDay
+            if (delta !in 0L..30L || creditRow.amountMinor > d.rawRow.amountMinor) return@firstOrNull false
+            val vpaHit = hasVpa && d.vpaHandle.equals(vpaLower, ignoreCase = true)
+            val partyHit = hasParty && d.cleanCounterparty.equals(partyLower, ignoreCase = true)
+            val brandHit = isRetailOrRefundBrand && d.cleanCounterparty.contains(partyLower, ignoreCase = true)
+            vpaHit || partyHit || brandHit
         }
+
+        // Priority 2: Matching EXPENSE already in Tally (0..30 days earlier, refund <= debit)
+        // Inspects both `rawSms` AND `searchableText` so previously PDF-imported expenses (rawSms == "") match!
+        val pastHit = pastEntries.firstOrNull { e ->
+            if (e.type != EntryType.EXPENSE) return@firstOrNull false
+            val delta = creditRow.epochDay - e.epochDay
+            if (delta !in 0L..30L || creditRow.amountMinor > e.amountMinor) return@firstOrNull false
+            val vpaHit = hasVpa && (
+                e.rawSms.contains(vpaLower, ignoreCase = true) ||
+                    e.searchableText.contains(vpaLower, ignoreCase = true)
+                )
+            val partyHit = (isRetailOrRefundBrand || allowGeneralPartyMatch) && (
+                e.title.equals(partyLower, ignoreCase = true) ||
+                    e.title.contains(partyLower, ignoreCase = true) ||
+                    e.merchantOrPerson.equals(partyLower, ignoreCase = true) ||
+                    e.searchableText.contains(partyLower, ignoreCase = true)
+                )
+            vpaHit || partyHit
+        }
+
+        return PriorRefundDebitMatch(
+            sameStatementDebit = stmtHit,
+            pastExpenseEntry = pastHit,
+        )
+    }
+
+    private fun resolveStatementRefundCategoryId(
+        narr: ParsedStatementNarration,
+        suggestedTitle: String,
+        priorMatch: PriorRefundDebitMatch,
+        activeCategories: List<Category>,
+        pastEntries: List<LedgerEntry>,
+    ): Long? {
+        if (activeCategories.isEmpty()) return null
+        val activeIds = activeCategories.map { it.id }.toSet()
+
+        // 1. Matching debit in the SAME PDF statement (guaranteed identical Category!)
+        priorMatch.sameStatementDebit?.suggestedCategoryId?.takeIf { it in activeIds }?.let { return it }
+
+        // 2. Matching recent (0..30d) EXPENSE in Tally (including previously PDF-imported entries!)
+        priorMatch.pastExpenseEntry?.categoryId?.takeIf { it in activeIds }?.let { return it }
+
+        // 3. Historical (>30d) VPA or counterparty lookup across past EXPENSE or Refund INCOME entries
+        val vpaLower = narr.vpaHandle.trim().lowercase(Locale.ENGLISH)
+        val partyLower = narr.cleanCounterparty.trim().lowercase(Locale.ENGLISH)
+        if (vpaLower.length >= 4) {
+            val byVpa = pastEntries.firstOrNull { e ->
+                e.categoryId != null && e.categoryId in activeIds &&
+                    (e.type == EntryType.EXPENSE || (e.type == EntryType.INCOME && e.incomeStreamId == null)) &&
+                    (e.rawSms.contains(vpaLower, ignoreCase = true) || e.searchableText.contains(vpaLower, ignoreCase = true))
+            }
+            if (byVpa?.categoryId != null) return byVpa.categoryId
+        }
+        if (partyLower.length >= 3) {
+            val byParty = pastEntries.firstOrNull { e ->
+                e.categoryId != null && e.categoryId in activeIds &&
+                    (e.type == EntryType.EXPENSE || (e.type == EntryType.INCOME && e.incomeStreamId == null)) &&
+                    (e.title.equals(partyLower, ignoreCase = true) ||
+                        e.merchantOrPerson.equals(partyLower, ignoreCase = true) ||
+                        e.searchableText.contains(partyLower, ignoreCase = true))
+            }
+            if (byParty?.categoryId != null) return byParty.categoryId
+        }
+
+        // 4. Dictionary / generic refund fallback (covers refunds whose original expense is NOT in Tally)
+        return IndianSmsEngine.suggestRefundCategoryId(
+            merchant = narr.cleanCounterparty,
+            title = suggestedTitle,
+            rawBody = narr.classificationProbe,
+            categories = activeCategories,
+            pastEntries = pastEntries,
+        )
     }
 
     private fun suggestStatementIncomeStreamId(

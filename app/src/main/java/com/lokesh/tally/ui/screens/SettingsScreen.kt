@@ -18,6 +18,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,6 +74,8 @@ import com.lokesh.tally.util.CurrencySpec
 import com.lokesh.tally.util.Dates
 import com.lokesh.tally.util.GroupingStyle
 import com.lokesh.tally.util.MoneyFormat
+import com.lokesh.tally.util.SavedStatementDraftSummary
+import com.lokesh.tally.util.StatementDraftStorage
 import com.lokesh.tally.util.TimelineSummary
 import kotlinx.coroutines.launch
 import sh.calvin.reorderable.ReorderableItem
@@ -94,6 +98,9 @@ fun SettingsScreen(
     activeTimelineSummary: TimelineSummary? = null,
     onOpenTripsManager: () -> Unit = {},
     onImportPdfStatement: () -> Unit = {},
+    savedStatementDrafts: List<SavedStatementDraftSummary> = emptyList(),
+    onResumeStatementDraft: (String) -> Unit = {},
+    onDeleteStatementDraft: (String) -> Unit = {},
     onEnsureNotificationPermission: () -> Unit,
     onResetAllData: () -> Unit,
     onShowMessage: (String) -> Unit,
@@ -389,12 +396,154 @@ fun SettingsScreen(
                             }
                         }
                         HorizontalDivider(color = t.divider, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
-                        SettingsCompactRow(
-                            icon = Icons.Rounded.PictureAsPdf,
-                            title = "Import PDF Statement",
-                            trailingValue = "Offline PDF",
-                            onClick = onImportPdfStatement
-                        )
+                        if (savedStatementDrafts.isEmpty()) {
+                            SettingsCompactRow(
+                                icon = Icons.Rounded.PictureAsPdf,
+                                title = "Import PDF Statement",
+                                trailingValue = "Select PDF",
+                                onClick = onImportPdfStatement
+                            )
+                        } else {
+                            var draftsExpanded by rememberSaveable { mutableStateOf(false) }
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    Modifier
+                                        .weight(1f)
+                                        .clickable(
+                                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                            indication = null,
+                                        ) { draftsExpanded = !draftsExpanded },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(t.accentSoft),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Rounded.PictureAsPdf, null, tint = t.accentStrong, modifier = Modifier.size(18.dp))
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Text(
+                                            "Import PDF Statement",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = t.text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Row(
+                                            Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .border(1.dp, t.divider, RoundedCornerShape(50))
+                                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                "${savedStatementDrafts.size}/${StatementDraftStorage.MAX_DRAFTS} saved",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = t.textMuted,
+                                                maxLines = 1,
+                                            )
+                                            Icon(
+                                                if (draftsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                                contentDescription = if (draftsExpanded) "Hide drafts" else "Show drafts",
+                                                tint = t.textMuted,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Row(
+                                    Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(onClick = onImportPdfStatement)
+                                        .padding(vertical = 4.dp, horizontal = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "Select PDF",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                        color = t.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Icon(Icons.Rounded.ChevronRight, null, tint = t.textFaint, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            AnimatedVisibility(visible = draftsExpanded) {
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp)
+                                        .padding(bottom = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    savedStatementDrafts.forEach { draft ->
+                                        val tail = draft.accountLast4.takeIf { it.isNotBlank() && !draft.institutionName.contains(it) }?.let { " ••$it" }.orEmpty()
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(t.cardAlt)
+                                                .clickable { onResumeStatementDraft(draft.id) }
+                                                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Bookmark,
+                                                null,
+                                                tint = t.accentStrong,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    "${draft.institutionName.ifBlank { draft.fileName }}$tail",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = t.text,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    "${draft.dateRangeLabel} · ${draft.selectedRows}/${draft.totalRows} selected",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = t.textMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Text(
+                                                "Resume",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = t.accentStrong,
+                                                modifier = Modifier.padding(horizontal = 6.dp),
+                                            )
+                                            IconButton(
+                                                onClick = { onDeleteStatementDraft(draft.id) },
+                                                modifier = Modifier.size(32.dp),
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.DeleteOutline,
+                                                    "Delete draft",
+                                                    tint = t.textMuted,
+                                                    modifier = Modifier.size(17.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         HorizontalDivider(color = t.divider, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
                         val activeRuleCount = rules.count { it.active }
                         SettingsCompactRow(
@@ -1398,6 +1547,7 @@ fun SettingsScreen(
                                     vm.repo.importZipBundleOrJson(inp)
                                 }
                                 dbReport = vm.repo.auditAndReconcileDatabase()
+                                vm.refreshSavedStatementDrafts()
                             }.onSuccess { onShowMessage("Backup restored ✓") }
                                 .onFailure { onShowMessage("Restore failed") }
                         }
@@ -1515,8 +1665,8 @@ private fun SettingsToggleRow(
 ) {
     val t = tally
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).background(t.accentSoft), contentAlignment = Alignment.Center) {
-            Icon(icon, null, tint = t.accentStrong, modifier = Modifier.size(20.dp))
+        Box(Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(t.accentSoft), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = t.accentStrong, modifier = Modifier.size(18.dp))
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {

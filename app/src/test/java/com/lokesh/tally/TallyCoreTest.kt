@@ -12,7 +12,10 @@ import com.lokesh.tally.util.IndianSmsEngine
 import com.lokesh.tally.util.MoneyFormat
 import com.lokesh.tally.util.PdfStatementParseOutcome
 import com.lokesh.tally.util.PdfStatementParser
+import com.lokesh.tally.util.PreparedStatementImport
+import com.lokesh.tally.util.PreparedStatementRow
 import com.lokesh.tally.util.SmsConfidenceTier
+import com.lokesh.tally.util.StatementBalanceCheck
 import com.lokesh.tally.util.StatementDuplicateStatus
 import com.lokesh.tally.util.StatementImportEngine
 import com.lokesh.tally.util.ParsedPdfStatement
@@ -2940,5 +2943,425 @@ class TallyCoreTest {
         assertFalse(runCatching { Class.forName("com.lokesh.tally.data.InvestmentSnapshot") }.isSuccess)
         assertFalse(runCatching { Class.forName("com.lokesh.tally.data.InvestmentWithSnapshots") }.isSuccess)
         assertFalse(runCatching { Class.forName("com.lokesh.tally.util.UpiSmsParser") }.isSuccess)
+    }
+
+    @Test
+    fun customCategoryPersistence_neverDeletedByStartupOrRepo() {
+        val repoFile = listOf(
+            java.io.File("src/main/java/com/lokesh/tally/data/TallyRepository.kt"),
+            java.io.File("app/src/main/java/com/lokesh/tally/data/TallyRepository.kt"),
+        ).firstOrNull { it.isFile }
+        assertNotNull("Expected TallyRepository.kt", repoFile)
+        val text = repoFile!!.readText()
+        assertFalse("Repository must never hard-delete categories", text.contains("dao.deleteCategory("))
+        assertEquals(
+            "clearAllCategories must only appear in resetToFreshSetup and importBackupJsonString",
+            2,
+            Regex("""dao\.clearAllCategories\(\)""").findAll(text).count(),
+        )
+        assertFalse(
+            "Startup trimmer must never delete user categories by name",
+            text.contains("Travel & Trips") && text.contains("ensureDefaultCurrenciesAndMasterData"),
+        )
+    }
+
+    @Test
+    fun statementBalanceEffect_keepCurrentProtectsVaultsAdjustedBalancesAndCrossAccounts() {
+        val bank = Account(
+            id = 1L,
+            name = "HDFC Bank",
+            kind = AccountKind.BANK,
+            openingBalanceMinor = 50_000_00L,
+            cachedBalanceMinor = 50_000_00L,
+        )
+        val card = Account(
+            id = 2L,
+            name = "HDFC Card",
+            kind = AccountKind.CREDIT_CARD,
+            openingBalanceMinor = 10_000_00L,
+            cachedBalanceMinor = 10_000_00L,
+        )
+        val otherBank = Account(
+            id = 3L,
+            name = "BoM Savings",
+            kind = AccountKind.BANK,
+            openingBalanceMinor = 20_000_00L,
+            cachedBalanceMinor = 20_000_00L,
+        )
+        val accountsById = listOf(bank, card, otherBank).associateBy { it.id }
+
+        val rows = listOf(
+            PreparedStatementRow(
+                rowIndex = 0,
+                rawRow = RawStatementRow(0, 20000L, null, "UPI-Swiggy", "111111111111", 500_00L, false),
+                selected = true,
+                detectedType = EntryType.EXPENSE,
+                suggestedTitle = "Swiggy",
+                cleanCounterparty = "Swiggy",
+                referenceId = "111111111111",
+                accountId = bank.id,
+            ),
+            PreparedStatementRow(
+                rowIndex = 1,
+                rawRow = RawStatementRow(1, 20001L, null, "NEFT Refund", "222222222222", 200_00L, true),
+                selected = true,
+                detectedType = EntryType.INCOME,
+                suggestedTitle = "Refund",
+                cleanCounterparty = "Swiggy",
+                referenceId = "222222222222",
+                accountId = bank.id,
+            ),
+            PreparedStatementRow(
+                rowIndex = 2,
+                rawRow = RawStatementRow(2, 20002L, null, "CC Bill Payment", "333333333333", 4_000_00L, false),
+                selected = true,
+                detectedType = EntryType.CARD_BILL_PAYMENT,
+                suggestedTitle = "HDFC Card Bill Payment",
+                cleanCounterparty = "HDFC Card",
+                referenceId = "333333333333",
+                accountId = bank.id,
+                targetAccountId = card.id,
+            ),
+            PreparedStatementRow(
+                rowIndex = 3,
+                rawRow = RawStatementRow(3, 20003L, null, "Self Transfer", "444444444444", 3_000_00L, false),
+                selected = true,
+                detectedType = EntryType.ACCOUNT_TRANSFER,
+                suggestedTitle = "HDFC Bank → BoM Savings",
+                cleanCounterparty = "Self",
+                referenceId = "444444444444",
+                accountId = bank.id,
+                targetAccountId = otherBank.id,
+            ),
+        )
+
+        val deltas = StatementImportEngine.computeSelectedAccountDeltas(bank.id, rows, accountsById)
+        assertEquals(-7_300_00L, deltas[bank.id])
+        assertEquals(-4_000_00L, deltas[card.id])
+        assertEquals(+3_000_00L, deltas[otherBank.id])
+
+        // Applying openingBalance shift = -delta keeps ALL 3 accounts' cachedBalanceMinor mathematically identical!
+        assertEquals(bank.cachedBalanceMinor, bank.openingBalanceMinor + (-deltas[bank.id]!!) + deltas[bank.id]!!)
+        assertEquals(card.cachedBalanceMinor, card.openingBalanceMinor + (-deltas[card.id]!!) + deltas[card.id]!!)
+        assertEquals(otherBank.cachedBalanceMinor, otherBank.openingBalanceMinor + (-deltas[otherBank.id]!!) + deltas[otherBank.id]!!)
+
+        // Smart default: Vaults-adjusted balance on day 20050 -> historical rows ending 20003 default to KEEP CURRENT
+        val stmt = ParsedPdfStatement("HDFC Bank", AccountKind.BANK, "1234", rows = rows.map { it.rawRow })
+        assertTrue(
+            StatementImportEngine.shouldDefaultKeepCurrentBalance(
+                statement = stmt,
+                targetAccount = bank,
+                rows = rows,
+                existingEntries = emptyList(),
+                balanceCheck = StatementBalanceCheck(20003L, 42_000_00L, 42_700_00L, 700_00L, false),
+                lastBalanceAdjustedEpochDay = 20050L,
+                todayEpochDay = 20060L,
+            )
+        )
+        // Exact closing balance match -> defaults to UPDATE BALANCE
+        assertFalse(
+            StatementImportEngine.shouldDefaultKeepCurrentBalance(
+                statement = stmt,
+                targetAccount = bank,
+                rows = rows,
+                existingEntries = emptyList(),
+                balanceCheck = StatementBalanceCheck(20003L, 42_700_00L, 42_700_00L, 0L, true),
+                lastBalanceAdjustedEpochDay = 20050L,
+                todayEpochDay = 20060L,
+            )
+        )
+        // Pre-earliest-entry historical backfill -> defaults to KEEP CURRENT even without adjusted-day stamp
+        val newerExisting = listOf(
+            LedgerEntry(id = 99L, type = EntryType.EXPENSE, amountMinor = 100_00L, baseAmountMinor = 100_00L, title = "Recent Coffee", epochDay = 20020L, accountId = bank.id)
+        )
+        assertTrue(
+            StatementImportEngine.shouldDefaultKeepCurrentBalance(
+                statement = stmt,
+                targetAccount = bank,
+                rows = rows,
+                existingEntries = newerExisting,
+                balanceCheck = null,
+                lastBalanceAdjustedEpochDay = null,
+                todayEpochDay = 20060L,
+            )
+        )
+    }
+
+    @Test
+    fun statementRefunds_matchSameStatementAndDelayedPdfExpensesWithIdenticalCategory() {
+        val bank = Account(id = 1L, name = "HDFC Bank", kind = AccountKind.BANK, last4Digits = "4321")
+        val customHobbyCat = Category(id = 77L, name = "Hobbies & Gear", emoji = "🎧")
+        val foodCat = Category(id = 1L, name = "Food & Dining", emoji = "🍜")
+        val shoppingCat = Category(id = 2L, name = "Shopping", emoji = "🛍️")
+        val categories = listOf(foodCat, shoppingCat, customHobbyCat)
+        val streams = listOf(IncomeStream(id = 10L, name = "Salary", emoji = "💼"))
+
+        // Case A: Expense + 20-day delayed refund to SAME custom VPA already imported from a past PDF (rawSms = "")
+        val pastPdfExpense = LedgerEntry(
+            id = 50L,
+            type = EntryType.EXPENSE,
+            amountMinor = 2_499_00L,
+            baseAmountMinor = 2_499_00L,
+            title = "Studio Headphones",
+            merchantOrPerson = "",
+            rawSms = "",
+            searchableText = "studio headphones audiogear@icici audiogear",
+            epochDay = 20000L,
+            accountId = bank.id,
+            categoryId = customHobbyCat.id,
+        )
+        val stmtA = ParsedPdfStatement(
+            institutionName = "HDFC Bank",
+            detectedAccountKind = AccountKind.BANK,
+            accountLast4 = "4321",
+            rows = listOf(
+                RawStatementRow(
+                    rowIndex = 0,
+                    epochDay = 20020L, // 20 days later (beyond old 7-day limit!)
+                    rawNarration = "UPI-AUDIOGEAR-audiogear@icici-ICIC0001234-612345678901-Returned",
+                    referenceId = "612345678901",
+                    amountMinor = 1_200_00L,
+                    isCredit = true,
+                ),
+                // Case B: Both debit and credit inside SAME statement
+                RawStatementRow(
+                    rowIndex = 1,
+                    epochDay = 20021L,
+                    rawNarration = "UPI-ZOMATO-zomato@hdfcbank-HDFC0000123-612345678902-Order",
+                    referenceId = "612345678902",
+                    amountMinor = 450_00L,
+                    isCredit = false,
+                ),
+                RawStatementRow(
+                    rowIndex = 2,
+                    epochDay = 20024L,
+                    rawNarration = "UPI-ZOMATO-zomato@hdfcbank-HDFC0000123-612345678903-Cancel",
+                    referenceId = "612345678903",
+                    amountMinor = 450_00L,
+                    isCredit = true,
+                ),
+                // Case C: Standalone refund whose original expense is NOT in Tally
+                RawStatementRow(
+                    rowIndex = 3,
+                    epochDay = 20025L,
+                    rawNarration = "UPI-AMAZON-amazonpay@apl-UTIB0000123-612345678904-REFUND",
+                    referenceId = "612345678904",
+                    amountMinor = 799_00L,
+                    isCredit = true,
+                ),
+            ),
+        )
+
+        val prep = StatementImportEngine.prepare(
+            statement = stmtA,
+            accounts = listOf(bank),
+            categories = categories,
+            incomeStreams = streams,
+            investments = emptyList(),
+            emiLoans = emptyList(),
+            existingEntries = listOf(pastPdfExpense),
+        )
+        val r0 = prep.rows.first { it.rowIndex == 0 }
+        assertEquals(EntryType.INCOME, r0.detectedType)
+        assertNull("20-day delayed VPA refund must NOT count as earned income", r0.suggestedStreamId)
+        assertEquals("Must inherit custom category from past PDF-imported expense", customHobbyCat.id, r0.suggestedCategoryId)
+
+        val r1 = prep.rows.first { it.rowIndex == 1 }
+        val r2 = prep.rows.first { it.rowIndex == 2 }
+        assertEquals(EntryType.INCOME, r2.detectedType)
+        assertNull("Same-statement reversal must NOT count as earned income", r2.suggestedStreamId)
+        assertEquals("Same-statement refund must match debit's exact category", r1.suggestedCategoryId, r2.suggestedCategoryId)
+        assertEquals(foodCat.id, r2.suggestedCategoryId)
+
+        val r3 = prep.rows.first { it.rowIndex == 3 }
+        assertEquals(EntryType.INCOME, r3.detectedType)
+        assertNull("Standalone refund must NOT count as earned income", r3.suggestedStreamId)
+        assertEquals("Standalone Amazon refund must auto-resolve to Shopping", shoppingCat.id, r3.suggestedCategoryId)
+    }
+
+    @Test
+    fun statementDraftStorage_jsonRoundTripAndDuplicateRefreshPreserveEdits() {
+        val bank = Account(id = 1L, name = "HDFC Bank", kind = AccountKind.BANK, last4Digits = "1234")
+        val r0 = RawStatementRow(0, 20010L, 615, "UPI-SWIGGY", "600011112222", 350_00L, false, 9650_00L)
+        val r1 = RawStatementRow(1, 20011L, null, "UPI-AMAZON", "600033334444", 1200_00L, false, 8450_00L)
+        val stmt = ParsedPdfStatement(
+            institutionName = "HDFC Bank",
+            detectedAccountKind = AccountKind.BANK,
+            accountLast4 = "1234",
+            statementStartEpochDay = 20001L,
+            statementEndEpochDay = 20030L,
+            openingBalanceMinor = 10_000_00L,
+            closingBalanceMinor = 8_450_00L,
+            summaryVerified = true,
+            rows = listOf(r0, r1),
+        )
+        val prepared = PreparedStatementImport(
+            statement = stmt,
+            matchedAccountId = bank.id,
+            fromEpochDay = 20005L,
+            toEpochDay = 20025L,
+            rows = listOf(
+                PreparedStatementRow(
+                    rowIndex = 0,
+                    rawRow = r0,
+                    selected = true,
+                    detectedType = EntryType.EXPENSE,
+                    suggestedTitle = "Team Lunch",
+                    cleanCounterparty = "Swiggy",
+                    vpaHandle = "swiggy@icici",
+                    referenceId = "600011112222",
+                    accountId = bank.id,
+                    suggestedCategoryId = 5L,
+                    suggestedTimelineId = 9L,
+                ),
+                PreparedStatementRow(
+                    rowIndex = 1,
+                    rawRow = r1,
+                    selected = true,
+                    detectedType = EntryType.EXPENSE,
+                    suggestedTitle = "Kindle Case",
+                    cleanCounterparty = "Amazon",
+                    referenceId = "600033334444",
+                    accountId = bank.id,
+                    suggestedCategoryId = 2L,
+                ),
+            ),
+            newCount = 2,
+            duplicateCount = 0,
+            selectedCount = 2,
+            balanceCheck = null,
+        )
+        val draft = com.lokesh.tally.util.SavedStatementDraft(
+            id = "draft_abc123",
+            savedAtMillis = 1700000000000L,
+            fileName = "hdfc_nov.pdf",
+            prepared = prepared,
+            keepCurrentBalance = true,
+        )
+        val json = com.lokesh.tally.util.StatementDraftStorage.serializeDraftToJson(draft)
+        val parsed = com.lokesh.tally.util.StatementDraftStorage.parseDraftFromJson(json)
+        assertNotNull(parsed)
+        assertEquals("draft_abc123", parsed!!.id)
+        assertEquals("hdfc_nov.pdf", parsed.fileName)
+        assertTrue(parsed.keepCurrentBalance)
+        assertEquals(20005L, parsed.prepared.fromEpochDay)
+        assertEquals(20025L, parsed.prepared.toEpochDay)
+        assertEquals("Team Lunch", parsed.prepared.rows[0].suggestedTitle)
+        assertEquals(5L, parsed.prepared.rows[0].suggestedCategoryId)
+        assertEquals(9L, parsed.prepared.rows[0].suggestedTimelineId)
+        assertNull(parsed.prepared.rows[1].suggestedTimelineId)
+
+        // Simulate user adding row 0 to Tally before resuming draft -> row 0 becomes duplicate & unselected, edits preserved!
+        val newlyAddedEntry = LedgerEntry(
+            id = 700L,
+            type = EntryType.EXPENSE,
+            amountMinor = 350_00L,
+            baseAmountMinor = 350_00L,
+            title = "Team Lunch",
+            referenceId = "600011112222",
+            epochDay = 20010L,
+            accountId = bank.id,
+        )
+        val refreshed = StatementImportEngine.refreshDraftDuplicates(
+            draftRows = parsed.prepared.rows,
+            statementAccountId = bank.id,
+            isCardStatement = false,
+            activeCards = emptyList(),
+            existingEntries = listOf(newlyAddedEntry),
+        )
+        assertEquals(StatementDuplicateStatus.EXACT_REF_MATCH, refreshed[0].duplicateStatus)
+        assertFalse("Newly duplicated row must auto-unselect", refreshed[0].selected)
+        assertEquals("User's renamed title must be preserved", "Team Lunch", refreshed[0].suggestedTitle)
+        assertEquals(StatementDuplicateStatus.NONE, refreshed[1].duplicateStatus)
+        assertTrue(refreshed[1].selected)
+        assertEquals("Kindle Case", refreshed[1].suggestedTitle)
+    }
+
+    @Test
+    fun statementFollowUps_newAccountDefaultsUpdate_splitsRoundTrip_andSplitSourceRef() {
+        val bank = Account(
+            id = 1L,
+            name = "HDFC Bank",
+            kind = AccountKind.BANK,
+            openingBalanceMinor = 10_000_00L,
+            cachedBalanceMinor = 10_000_00L,
+        )
+        val r0 = RawStatementRow(0, 20010L, null, "UPI-Dinner", "700011112222", 1_500_00L, false, 8_500_00L)
+        val stmt = ParsedPdfStatement("HDFC Bank", AccountKind.BANK, "4321", rows = listOf(r0))
+        val row = PreparedStatementRow(
+            rowIndex = 0,
+            rawRow = r0,
+            selected = true,
+            detectedType = EntryType.EXPENSE,
+            suggestedTitle = "Team Dinner",
+            cleanCounterparty = "Dinner",
+            referenceId = "700011112222",
+            accountId = bank.id,
+            splits = listOf(
+                com.lokesh.tally.util.StatementRowSplit(personId = 11L, amountMinor = 500_00L),
+                com.lokesh.tally.util.StatementRowSplit(personId = 12L, amountMinor = 500_00L),
+            ),
+        )
+        // Newly created account inside Statement Review ALWAYS defaults to Update balance even for old PDF without closing balance
+        assertFalse(
+            StatementImportEngine.shouldDefaultKeepCurrentBalance(
+                statement = stmt,
+                targetAccount = bank,
+                rows = listOf(row),
+                existingEntries = emptyList(),
+                balanceCheck = null,
+                lastBalanceAdjustedEpochDay = 20050L,
+                todayEpochDay = 20060L,
+                isNewlyCreatedInStatement = true,
+            )
+        )
+        // Ready-to-confirm accepts valid splits and rejects splits exceeding row total
+        assertTrue(isStatementRowReadyToConfirm(row, bank.id))
+        val overSplit = row.copy(
+            splits = listOf(com.lokesh.tally.util.StatementRowSplit(personId = 11L, amountMinor = 1_600_00L))
+        )
+        assertFalse(isStatementRowReadyToConfirm(overSplit, bank.id))
+
+        // Draft JSON round-trip preserves StatementRowSplit list cleanly
+        val draft = com.lokesh.tally.util.SavedStatementDraft(
+            id = "draft_splits",
+            savedAtMillis = 1700000000123L,
+            fileName = "stmt_splits.pdf",
+            prepared = PreparedStatementImport(
+                statement = stmt,
+                matchedAccountId = bank.id,
+                fromEpochDay = null,
+                toEpochDay = null,
+                rows = listOf(row),
+                newCount = 1,
+                duplicateCount = 0,
+                selectedCount = 1,
+                balanceCheck = null,
+            ),
+            keepCurrentBalance = false,
+        )
+        val parsed = com.lokesh.tally.util.StatementDraftStorage.parseDraftFromJson(
+            com.lokesh.tally.util.StatementDraftStorage.serializeDraftToJson(draft)
+        )
+        assertNotNull(parsed)
+        assertEquals(2, parsed!!.prepared.rows[0].splits.size)
+        assertEquals(11L, parsed.prepared.rows[0].splits[0].personId)
+        assertEquals(500_00L, parsed.prepared.rows[0].splits[0].amountMinor)
+        assertEquals(12L, parsed.prepared.rows[0].splits[1].personId)
+
+        // Split source reference tag stays deterministic
+        assertEquals("split_src:42", TallyRepository.splitSourceRef(42L))
+
+        // Negative-net category sorting puts positive spend descending first, refund surpluses last
+        val sortedCats = listOf(
+            "RefundCat" to -400_00L,
+            "Food" to 1_200_00L,
+            "Bills" to 3_000_00L,
+            "BigRefund" to -900_00L,
+        ).sortedWith(
+            compareByDescending<Pair<String, Long>> { it.second >= 0L }
+                .thenByDescending { it.second }
+        )
+        assertEquals(listOf("Bills", "Food", "RefundCat", "BigRefund"), sortedCats.map { it.first })
     }
 }

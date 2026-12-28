@@ -62,6 +62,10 @@ data class AppSettings(
     val smsEnabledAnchorMillis: Long = 0L,
     val smsLastScannedMillis: Long = 0L,
     val smsMutedSenders: Set<String> = emptySet(),
+    /** Maps accountId -> epochDay of last explicit opening/current balance setup or adjustment. */
+    val accountBalanceAdjustedDays: Map<Long, Long> = emptyMap(),
+    /** Accounts created directly inside Statement Review (auto-swept if orphaned with zero entries/drafts/edits). */
+    val statementCreatedAccountIds: Set<Long> = emptySet(),
 ) {
     val pulseEnabledInsightCount: Int
         get() = listOf(
@@ -125,6 +129,8 @@ class SettingsStore(private val context: Context) {
         val smsEnabledAnchorMillis = longPreferencesKey("sms_enabled_anchor_millis")
         val smsLastScannedMillis = longPreferencesKey("sms_last_scanned_millis")
         val smsMutedSenders = stringSetPreferencesKey("sms_muted_senders")
+        val accountBalanceAdjustedDays = stringPreferencesKey("account_balance_adjusted_days")
+        val statementCreatedAccountIds = stringSetPreferencesKey("statement_created_account_ids")
     }
 
     val flow: Flow<AppSettings> = context.tallyDataStore.data.map { p ->
@@ -164,6 +170,10 @@ class SettingsStore(private val context: Context) {
             smsEnabledAnchorMillis = p[K.smsEnabledAnchorMillis] ?: 0L,
             smsLastScannedMillis = p[K.smsLastScannedMillis] ?: 0L,
             smsMutedSenders = p[K.smsMutedSenders] ?: emptySet(),
+            accountBalanceAdjustedDays = parseAccountBalanceAdjustedDays(p[K.accountBalanceAdjustedDays]),
+            statementCreatedAccountIds = (p[K.statementCreatedAccountIds] ?: emptySet())
+                .mapNotNull { it.toLongOrNull()?.takeIf { id -> id > 0L } }
+                .toSet(),
         )
     }
 
@@ -232,6 +242,49 @@ class SettingsStore(private val context: Context) {
         it[K.smsEnabledAnchorMillis] = 0L
         it[K.smsLastScannedMillis] = 0L
         it[K.smsMutedSenders] = emptySet()
+        it[K.accountBalanceAdjustedDays] = ""
+        it[K.statementCreatedAccountIds] = emptySet()
+    }
+
+    suspend fun addStatementCreatedAccountId(accountId: Long) {
+        if (accountId <= 0L) return
+        context.tallyDataStore.edit { p ->
+            val cur = p[K.statementCreatedAccountIds] ?: emptySet()
+            p[K.statementCreatedAccountIds] = cur + accountId.toString()
+        }
+    }
+
+    suspend fun removeStatementCreatedAccountId(accountId: Long) {
+        if (accountId <= 0L) return
+        context.tallyDataStore.edit { p ->
+            val cur = p[K.statementCreatedAccountIds] ?: emptySet()
+            val next = cur - accountId.toString()
+            if (next.size != cur.size) p[K.statementCreatedAccountIds] = next
+        }
+    }
+
+    suspend fun setStatementCreatedAccountIds(ids: Set<Long>) {
+        context.tallyDataStore.edit { p ->
+            p[K.statementCreatedAccountIds] = ids.filter { it > 0L }.map { it.toString() }.toSet()
+        }
+    }
+
+    suspend fun markAccountBalanceAdjusted(
+        accountId: Long,
+        epochDay: Long = com.lokesh.tally.util.Dates.todayEpochDay(),
+    ) {
+        if (accountId <= 0L) return
+        context.tallyDataStore.edit { p ->
+            val map = parseAccountBalanceAdjustedDays(p[K.accountBalanceAdjustedDays]).toMutableMap()
+            map[accountId] = epochDay
+            p[K.accountBalanceAdjustedDays] = formatAccountBalanceAdjustedDays(map)
+        }
+    }
+
+    suspend fun clearAccountBalanceAdjustedDays() {
+        context.tallyDataStore.edit { p ->
+            p[K.accountBalanceAdjustedDays] = ""
+        }
     }
 
     /**
@@ -355,9 +408,30 @@ class SettingsStore(private val context: Context) {
         it[K.smsEnabledAnchorMillis] = smsEnabledAnchorMillis.coerceAtLeast(0L)
         it[K.smsLastScannedMillis] = smsLastScannedMillis.coerceAtLeast(0L)
         it[K.smsMutedSenders] = smsMutedSenders.map { s -> s.trim().uppercase() }.filter { s -> s.isNotEmpty() }.toSet()
+        it[K.accountBalanceAdjustedDays] = ""
+        it[K.statementCreatedAccountIds] = emptySet()
     }
 
     companion object {
+        internal fun parseAccountBalanceAdjustedDays(raw: String?): Map<Long, Long> {
+            if (raw.isNullOrBlank()) return emptyMap()
+            val out = LinkedHashMap<Long, Long>()
+            for (token in raw.split(',')) {
+                val sep = token.indexOf(':')
+                if (sep <= 0 || sep >= token.lastIndex) continue
+                val accId = token.substring(0, sep).trim().toLongOrNull() ?: continue
+                val day = token.substring(sep + 1).trim().toLongOrNull() ?: continue
+                if (accId > 0L) out[accId] = day
+            }
+            return out
+        }
+
+        internal fun formatAccountBalanceAdjustedDays(map: Map<Long, Long>): String {
+            return map.entries
+                .filter { it.key > 0L }
+                .joinToString(",") { "${it.key}:${it.value}" }
+        }
+
         fun hashPin(pin: String): String {
             val md = MessageDigest.getInstance("SHA-256")
             val bytes = md.digest(("tally_pin_salt_v1:$pin").toByteArray(Charsets.UTF_8))

@@ -1,10 +1,12 @@
 package com.lokesh.tally.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -14,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -41,8 +44,11 @@ import com.lokesh.tally.util.MoneyFormat
 import com.lokesh.tally.util.ParsedPdfStatement
 import com.lokesh.tally.util.PreparedStatementImport
 import com.lokesh.tally.util.PreparedStatementRow
+import com.lokesh.tally.util.SaveDraftResult
+import com.lokesh.tally.util.SavedStatementDraftSummary
 import com.lokesh.tally.util.StatementDuplicateStatus
 import com.lokesh.tally.util.StatementImportEngine
+import com.lokesh.tally.util.StatementRowSplit
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -161,17 +167,25 @@ fun StatementReviewSheet(
     people: List<Person>,
     timelines: List<TimelineEvent>,
     existingEntries: List<EntryWithItems>,
+    accountBalanceAdjustedDays: Map<Long, Long> = emptyMap(),
+    initialKeepCurrentBalance: Boolean? = null,
+    activeDraftId: String? = null,
+    hasSessionChanges: Boolean = false,
+    createdAccountIdsInSession: Set<Long> = emptySet(),
+    onMarkSessionEdited: () -> Unit = {},
     onChangeScope: (overrideAccountId: Long?, fromEpochDay: Long?, toEpochDay: Long?) -> Unit,
     onCreateAccount: (statement: ParsedPdfStatement, customName: String, openingOrLimitMinor: Long) -> Unit,
+    onCreateInlineAccount: (name: String, kind: String, last4Digits: String, openingOrLimitMinor: Long, onCreated: (Long, String) -> Unit) -> Unit = { _, _, _, _, _ -> },
+    onCreateCategory: (name: String, emoji: String, onCreated: (Long) -> Unit) -> Unit = { _, _, _ -> },
     onCreateInvestment: (name: String, assetClass: String, emoji: String, existingPrincipalMinor: Long, onCreated: (Long) -> Unit) -> Unit,
     onCreatePerson: (name: String, onCreated: (Long) -> Unit) -> Unit,
-    onCommit: (statementAccountId: Long, selectedRows: List<PreparedStatementRow>, statementLabel: String) -> Unit,
+    onSaveDraft: (rows: List<PreparedStatementRow>, keepCurrentBalance: Boolean, overwriteDraftId: String?, onResult: (SaveDraftResult) -> Unit) -> Unit = { _, _, _, _ -> },
+    onCommit: (statementAccountId: Long, selectedRows: List<PreparedStatementRow>, statementLabel: String, keepCurrentBalances: Boolean) -> Unit,
     onShowHint: (String) -> Unit,
-    onDismiss: () -> Unit,
+    onDismiss: (discarded: Boolean) -> Unit,
 ) {
     val t = tally
     val spec = LocalCurrencySpec.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val stmt = prepared.statement
     val isCardStmt = stmt.detectedAccountKind == AccountKind.CREDIT_CARD
 
@@ -186,9 +200,12 @@ fun StatementReviewSheet(
 
     var rows by remember(prepared) { mutableStateOf(prepared.rows) }
     var expandedRowIndex by remember(prepared) { mutableStateOf<Int?>(null) }
-    var activeFilter by remember(prepared) {
-        mutableStateOf(if (prepared.newCount > 0) StmtFilterTab.NEW else StmtFilterTab.ALL)
-    }
+    // Always default to "New" tab even when newCount == 0 so user sees the clean "already in Tally" state first.
+    var activeFilter by remember(prepared) { mutableStateOf(StmtFilterTab.NEW) }
+    var hasUnsavedEdits by remember(prepared) { mutableStateOf(false) }
+    var showUnsavedExitDialog by remember { mutableStateOf(false) }
+    var draftLimitList by remember { mutableStateOf<List<SavedStatementDraftSummary>?>(null) }
+    var closeAfterDraftSave by remember { mutableStateOf(false) }
 
     var showAccountPicker by remember { mutableStateOf(false) }
     var showCreateAccountDialog by remember { mutableStateOf(false) }
@@ -199,9 +216,13 @@ fun StatementReviewSheet(
     }
     var pendingCreateInvRowIdx by remember { mutableStateOf<Int?>(null) }
     var pendingCreatePersonRowIdx by remember { mutableStateOf<Int?>(null) }
+    var pendingCreatePersonForSplitRowIdx by remember { mutableStateOf<Int?>(null) }
+    var pendingCreateCatRowIdx by remember { mutableStateOf<Int?>(null) }
+    var pendingCreateInlineAccReq by remember { mutableStateOf<Triple<Int, String, Boolean>?>(null) } // (rowIdx, kind, asTarget)
 
     val selectedAccId = prepared.matchedAccountId
     val selectedAcc = selectedAccId?.let { accountsById[it] }
+    val isSelectedAccNewInSession = selectedAccId != null && selectedAccId in createdAccountIdsInSession
 
     val liveBalanceCheck = remember(stmt, selectedAcc, rows, rawExistingEntries) {
         if (selectedAcc != null) {
@@ -209,9 +230,42 @@ fun StatementReviewSheet(
         } else null
     }
 
+    var userOverrodeBalanceMode by remember(selectedAccId, activeDraftId) { mutableStateOf(false) }
+    var keepCurrentBalance by remember(selectedAccId, activeDraftId, initialKeepCurrentBalance, isSelectedAccNewInSession) {
+        mutableStateOf(
+            initialKeepCurrentBalance ?: StatementImportEngine.shouldDefaultKeepCurrentBalance(
+                statement = stmt,
+                targetAccount = selectedAcc,
+                rows = prepared.rows,
+                existingEntries = rawExistingEntries,
+                balanceCheck = prepared.balanceCheck,
+                lastBalanceAdjustedEpochDay = selectedAccId?.let { accountBalanceAdjustedDays[it] },
+                isNewlyCreatedInStatement = isSelectedAccNewInSession,
+            )
+        )
+    }
+    LaunchedEffect(liveBalanceCheck?.isExactMatch, selectedAccId, isSelectedAccNewInSession) {
+        if (!userOverrodeBalanceMode && initialKeepCurrentBalance == null) {
+            keepCurrentBalance = StatementImportEngine.shouldDefaultKeepCurrentBalance(
+                statement = stmt,
+                targetAccount = selectedAcc,
+                rows = rows,
+                existingEntries = rawExistingEntries,
+                balanceCheck = liveBalanceCheck,
+                lastBalanceAdjustedEpochDay = selectedAccId?.let { accountBalanceAdjustedDays[it] },
+                isNewlyCreatedInStatement = isSelectedAccNewInSession,
+            )
+        }
+    }
+
     val newRowsCount = remember(rows) { rows.count { it.duplicateStatus == StatementDuplicateStatus.NONE } }
     val dupRowsCount = remember(rows) { rows.count { it.duplicateStatus != StatementDuplicateStatus.NONE } }
     val selectedRows = remember(rows) { rows.filter { it.selected } }
+    val selectedAccountDeltas = remember(selectedAccId, selectedRows, accountsById) {
+        if (selectedAccId != null && selectedRows.isNotEmpty()) {
+            StatementImportEngine.computeSelectedAccountDeltas(selectedAccId, selectedRows, accountsById)
+        } else emptyMap()
+    }
     val incompleteCount = remember(selectedRows, selectedAccId, peopleById, spec) {
         selectedRows.count { r ->
             !isStatementRowReadyToConfirm(r, selectedAccId) ||
@@ -237,31 +291,85 @@ fun StatementReviewSheet(
 
     fun updateRow(rowIdx: Int, transform: (PreparedStatementRow) -> PreparedStatementRow) {
         rows = rows.map { if (it.rowIndex == rowIdx) transform(it) else it }
+        hasUnsavedEdits = true
+        onMarkSessionEdited()
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = t.bg,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = t.textFaint) },
+    fun triggerSaveDraft(overwriteDraftId: String? = null, closeAfter: Boolean = true) {
+        closeAfterDraftSave = closeAfter
+        onSaveDraft(rows, keepCurrentBalance, overwriteDraftId) { result ->
+            when (result) {
+                is SaveDraftResult.Saved -> {
+                    hasUnsavedEdits = false
+                    draftLimitList = null
+                    onShowHint("Saved draft — resume anytime in Settings")
+                    if (closeAfterDraftSave) onDismiss(false)
+                }
+                is SaveDraftResult.LimitReached -> {
+                    draftLimitList = result.existing
+                }
+            }
+        }
+    }
+
+    fun requestClose() {
+        val dirty = hasUnsavedEdits || hasSessionChanges || createdAccountIdsInSession.isNotEmpty()
+        if (dirty && rows.isNotEmpty()) {
+            showUnsavedExitDialog = true
+        } else {
+            onDismiss(true)
+        }
+    }
+
+    fun fmtAccountBalanceLabel(acc: Account, balMinor: Long): String {
+        return if (acc.kind == AccountKind.CREDIT_CARD) {
+            when {
+                balMinor < 0L -> "+${MoneyFormat.format(-balMinor, spec)} credit"
+                balMinor > 0L -> "${MoneyFormat.format(balMinor, spec)} owed"
+                else -> "${MoneyFormat.format(0L, spec)} settled"
+            }
+        } else {
+            MoneyFormat.format(balMinor, spec)
+        }
+    }
+
+    BackHandler { requestClose() }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(t.bg)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {}
     ) {
         Column(
             Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.92f)
+                .fillMaxSize()
+                .statusBarsPadding()
                 .navigationBarsPadding()
+                .imePadding()
         ) {
-            // Header
+            // Full-Screen Header Bar
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp)
-                    .padding(bottom = 10.dp),
+                    .padding(start = 6.dp, end = 14.dp, top = 8.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                IconButton(onClick = { requestClose() }) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = t.text)
+                }
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Review Statement", style = MaterialTheme.typography.headlineSmall, color = t.text)
+                        Text(
+                            "Review Statement",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            color = t.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         if (stmt.summaryVerified) {
                             Box(
                                 Modifier
@@ -286,8 +394,25 @@ fun StatementReviewSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Rounded.Close, "Close", tint = t.textMuted)
+                Spacer(Modifier.width(6.dp))
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(t.card)
+                        .border(1.dp, t.divider, RoundedCornerShape(50))
+                        .clickable(enabled = !isLoading && rows.isNotEmpty()) {
+                            triggerSaveDraft(overwriteDraftId = null, closeAfter = true)
+                        }
+                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Rounded.BookmarkBorder, null, tint = t.accentStrong, modifier = Modifier.size(15.dp))
+                    Text(
+                        "Save",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = t.accentStrong,
+                    )
                 }
             }
 
@@ -435,6 +560,79 @@ fun StatementReviewSheet(
                             }
                         }
 
+                        // Balance Effect Mode Selector (Protects Vaults-adjusted balances during historical backfill)
+                        if (selectedAcc != null && selectedRows.isNotEmpty()) {
+                            val accDelta = selectedAccountDeltas[selectedAcc.id] ?: 0L
+                            val otherTouchedCount = selectedAccountDeltas.keys.count { it != selectedAcc.id }
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(t.cardAlt)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        "Balance Effect",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = t.text,
+                                    )
+                                    Row(
+                                        Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(t.card)
+                                            .padding(2.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        listOf(true to "Keep current", false to "Update balance").forEach { (keep, label) ->
+                                            val active = keepCurrentBalance == keep
+                                            Box(
+                                                Modifier
+                                                    .clip(RoundedCornerShape(50))
+                                                    .background(if (active) t.accentStrong else Color.Transparent)
+                                                    .clickable {
+                                                        keepCurrentBalance = keep
+                                                        userOverrodeBalanceMode = true
+                                                        hasUnsavedEdits = true
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    label,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = if (active) Color.White else t.textMuted,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                val previewLine = if (keepCurrentBalance) {
+                                    val otherNote = if (otherTouchedCount > 0) {
+                                        " · $otherTouchedCount linked account${if (otherTouchedCount == 1) "" else "s"} also unchanged"
+                                    } else ""
+                                    "Stays ${fmtAccountBalanceLabel(selectedAcc, selectedAcc.cachedBalanceMinor)} (historical backfill)$otherNote"
+                                } else {
+                                    val curBal = selectedAcc.cachedBalanceMinor
+                                    val nextBal = curBal + accDelta
+                                    val otherNote = if (otherTouchedCount > 0) {
+                                        " · updates $otherTouchedCount linked account${if (otherTouchedCount == 1) "" else "s"}"
+                                    } else ""
+                                    "${fmtAccountBalanceLabel(selectedAcc, curBal)} → ${fmtAccountBalanceLabel(selectedAcc, nextBal)}$otherNote"
+                                }
+                                Text(
+                                    previewLine,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (keepCurrentBalance) t.accentStrong else t.textMuted,
+                                )
+                            }
+                        }
+
                         // Passive Closing Balance Verification Banner
                         liveBalanceCheck?.let { check ->
                             val bgColor = if (check.isExactMatch) Palette.income.copy(alpha = 0.14f) else t.cardAlt
@@ -498,6 +696,7 @@ fun StatementReviewSheet(
                                         rows = rows.map { r ->
                                             if (r.rowIndex in visIds) r.copy(selected = !allVisibleSelected) else r
                                         }
+                                        hasUnsavedEdits = true
                                     }
                                     .padding(horizontal = 6.dp, vertical = 4.dp),
                             )
@@ -507,13 +706,14 @@ fun StatementReviewSheet(
 
                 if (visibleRows.isEmpty()) {
                     item(key = "stmt_empty") {
-                        Box(
+                        Column(
                             Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(18.dp))
                                 .background(t.card)
                                 .padding(24.dp),
-                            contentAlignment = Alignment.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text(
                                 if (activeFilter == StmtFilterTab.NEW) "All entries in this range are already in Tally ✓"
@@ -521,6 +721,15 @@ fun StatementReviewSheet(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = t.textMuted,
                             )
+                            if (activeFilter == StmtFilterTab.NEW && dupRowsCount > 0) {
+                                TextButton(onClick = { activeFilter = StmtFilterTab.DUPLICATES }) {
+                                    Text(
+                                        "View Already in Tally ($dupRowsCount)",
+                                        color = t.accentStrong,
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
+                                }
+                            }
                         }
                     }
                 } else {
@@ -555,6 +764,11 @@ fun StatementReviewSheet(
                             },
                             onRequestAddInvestment = { pendingCreateInvRowIdx = row.rowIndex },
                             onRequestAddPerson = { pendingCreatePersonRowIdx = row.rowIndex },
+                            onRequestAddPersonForSplit = { pendingCreatePersonForSplitRowIdx = row.rowIndex },
+                            onRequestAddCategory = { pendingCreateCatRowIdx = row.rowIndex },
+                            onRequestAddInlineAccount = { kind, asTarget ->
+                                pendingCreateInlineAccReq = Triple(row.rowIndex, kind, asTarget)
+                            },
                         )
                     }
                 }
@@ -593,7 +807,7 @@ fun StatementReviewSheet(
                         onClick = {
                             if (canCommit && selectedAccId != null) {
                                 val label = "${stmt.institutionName}${stmt.accountLast4.takeIf { it.isNotBlank() }?.let { " ••$it" }.orEmpty()}"
-                                onCommit(selectedAccId, selectedRows, label)
+                                onCommit(selectedAccId, selectedRows, label, keepCurrentBalance)
                             } else if (hintText.isNotBlank()) {
                                 onShowHint(hintText)
                             }
@@ -671,16 +885,20 @@ fun StatementReviewSheet(
         )
     }
 
-    // Create Account Dialog
+    // Create Account Dialog (clean institution name — never embeds "••last4" into Account.name!)
     if (showCreateAccountDialog) {
         val defaultName = remember(stmt) {
-            val base = stmt.institutionName.ifBlank { if (isCardStmt) "Credit Card" else "Bank Account" }
-            if (stmt.accountLast4.length == 4 && !base.contains(stmt.accountLast4)) "$base ••${stmt.accountLast4}" else base
+            stmt.institutionName.ifBlank { if (isCardStmt) "Credit Card" else "Bank Account" }
         }
         var accName by remember { mutableStateOf(defaultName) }
         var balOrLimitInput by remember {
             val prefill = if (isCardStmt) stmt.creditLimitMinor else stmt.openingBalanceMinor
             mutableStateOf(prefill?.let { MoneyFormat.formatPlainInput(it, spec) }.orEmpty())
+        }
+        val balFieldLabel = when {
+            isCardStmt -> "Credit limit (${spec.symbol.trim()})"
+            stmt.openingBalanceMinor != null -> "Opening balance before statement (${spec.symbol.trim()})"
+            else -> "Opening / current balance (${spec.symbol.trim()})"
         }
         AlertDialog(
             onDismissRequest = { showCreateAccountDialog = false },
@@ -699,7 +917,7 @@ fun StatementReviewSheet(
                     OutlinedTextField(
                         value = balOrLimitInput,
                         onValueChange = { balOrLimitInput = it },
-                        label = { Text(if (isCardStmt) "Credit limit (${spec.symbol.trim()})" else "Opening balance (${spec.symbol.trim()})") },
+                        label = { Text(balFieldLabel) },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.fillMaxWidth(),
@@ -862,6 +1080,268 @@ fun StatementReviewSheet(
             DatePicker(state = state)
         }
     }
+    // Inline + Add Person for Bill Split Dialog
+    pendingCreatePersonForSplitRowIdx?.let { targetRowIdx ->
+        var pName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { pendingCreatePersonForSplitRowIdx = null },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Add Person to Split") },
+            text = {
+                OutlinedTextField(
+                    value = pName,
+                    onValueChange = { pName = it },
+                    label = { Text("Name") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = pName.isNotBlank(),
+                    onClick = {
+                        val nm = pName.trim()
+                        pendingCreatePersonForSplitRowIdx = null
+                        onCreatePerson(nm) { newId ->
+                            updateRow(targetRowIdx) { cur ->
+                                val ids = (cur.splits.map { it.personId } + newId).distinct()
+                                val perShare = if (ids.isNotEmpty()) cur.rawRow.amountMinor / (ids.size + 1) else 0L
+                                cur.copy(splits = ids.map { StatementRowSplit(it, perShare.coerceAtLeast(1L)) })
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong),
+                ) { Text("Add & Split", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCreatePersonForSplitRowIdx = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    // Inline + New Category Dialog
+    pendingCreateCatRowIdx?.let { targetRowIdx ->
+        var catName by remember { mutableStateOf("") }
+        var catEmoji by remember { mutableStateOf("🏷️") }
+        AlertDialog(
+            onDismissRequest = { pendingCreateCatRowIdx = null },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("New Expense Category") },
+            text = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = catEmoji,
+                        onValueChange = { catEmoji = it.take(2) },
+                        label = { Text("Icon") },
+                        singleLine = true,
+                        modifier = Modifier.width(68.dp),
+                    )
+                    OutlinedTextField(
+                        value = catName,
+                        onValueChange = { catName = it },
+                        label = { Text("Category name") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = catName.isNotBlank(),
+                    onClick = {
+                        val nm = catName.trim()
+                        val em = catEmoji.ifBlank { "🏷️" }
+                        pendingCreateCatRowIdx = null
+                        onCreateCategory(nm, em) { newCatId ->
+                            updateRow(targetRowIdx) { it.copy(suggestedCategoryId = newCatId) }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong),
+                ) { Text("Create & Use", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCreateCatRowIdx = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    // Inline + Add Credit Card / Bank Account Dialog (for Card Bill & Account Transfer rows)
+    pendingCreateInlineAccReq?.let { (targetRowIdx, accKind, asTarget) ->
+        val creatingCard = accKind == AccountKind.CREDIT_CARD
+        var name by remember { mutableStateOf("") }
+        var last4 by remember { mutableStateOf("") }
+        var balOrLimit by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { pendingCreateInlineAccReq = null },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Add ${if (creatingCard) "Credit Card" else "Bank Account"}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text(if (creatingCard) "Card name (e.g. HDFC Millennia)" else "Bank name (e.g. SBI Savings)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = last4,
+                            onValueChange = { last4 = it.filter { ch -> ch.isDigit() }.take(4) },
+                            label = { Text("Last 4 (opt)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(0.9f),
+                        )
+                        OutlinedTextField(
+                            value = balOrLimit,
+                            onValueChange = { balOrLimit = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                            label = { Text(if (creatingCard) "Limit (${spec.symbol.trim()})" else "Balance (${spec.symbol.trim()})") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.weight(1.2f),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = name.isNotBlank(),
+                    onClick = {
+                        val nm = name.trim()
+                        val l4 = last4
+                        val amt = MoneyFormat.parseInputToMinor(balOrLimit, spec) ?: 0L
+                        pendingCreateInlineAccReq = null
+                        onCreateInlineAccount(nm, accKind, l4, amt) { newAccId, _ ->
+                            updateRow(targetRowIdx) { cur ->
+                                if (asTarget) cur.copy(targetAccountId = newAccId)
+                                else cur.copy(accountId = newAccId)
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong),
+                ) { Text("Add & Link", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCreateInlineAccReq = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showUnsavedExitDialog) {
+        val createdCount = createdAccountIdsInSession.size
+        val bodyMsg = if (createdCount > 0) {
+            "You have unsaved changes (including $createdCount newly created account${if (createdCount == 1) "" else "s"}). Save as a draft to resume later, or discard to remove unused accounts."
+        } else {
+            "You have unsaved edits in this statement review. Save it as a draft (up to 3) to resume later from Settings."
+        }
+        AlertDialog(
+            onDismissRequest = { showUnsavedExitDialog = false },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Save progress for later?") },
+            text = {
+                Text(
+                    bodyMsg,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = t.textMuted,
+                )
+            },
+            confirmButton = {
+                Column(
+                    Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            showUnsavedExitDialog = false
+                            triggerSaveDraft(overwriteDraftId = null, closeAfter = true)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                    ) { Text("Save for Later", color = Color.White, fontWeight = FontWeight.SemiBold) }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TextButton(
+                            onClick = {
+                                showUnsavedExitDialog = false
+                                onDismiss(true)
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Discard", color = Palette.danger, fontWeight = FontWeight.SemiBold) }
+                        TextButton(
+                            onClick = { showUnsavedExitDialog = false },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Keep Editing", color = t.textMuted) }
+                    }
+                }
+            },
+        )
+    }
+
+    draftLimitList?.let { existingDrafts ->
+        AlertDialog(
+            onDismissRequest = { draftLimitList = null },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text("Draft limit reached (3/3)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Tap a saved draft to replace it with this statement.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = t.textMuted,
+                    )
+                    existingDrafts.forEach { d ->
+                        val tail = d.accountLast4.takeIf { it.isNotBlank() }?.let { " ••$it" }.orEmpty()
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(t.cardAlt)
+                                .clickable {
+                                    triggerSaveDraft(overwriteDraftId = d.id, closeAfter = closeAfterDraftSave)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "${d.institutionName.ifBlank { d.fileName }}$tail",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = t.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    "${d.dateRangeLabel} · ${d.selectedRows}/${d.totalRows} selected",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = t.textMuted,
+                                )
+                            }
+                            Text(
+                                "Replace",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = Palette.danger,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { draftLimitList = null }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -889,9 +1369,13 @@ private fun StatementRowCard(
     onUpdateRow: (PreparedStatementRow) -> Unit,
     onRequestAddInvestment: () -> Unit,
     onRequestAddPerson: () -> Unit,
+    onRequestAddPersonForSplit: () -> Unit,
+    onRequestAddCategory: () -> Unit,
+    onRequestAddInlineAccount: (kind: String, asTarget: Boolean) -> Unit,
 ) {
     val t = tally
     val spec = LocalCurrencySpec.current
+    var showSplitEditor by remember(row.rowIndex) { mutableStateOf(row.splits.isNotEmpty()) }
 
     val isIncomeRefund = row.detectedType == EntryType.INCOME && row.suggestedStreamId == null
     val iouError = validateStatementRowIouError(row, peopleById, spec)
@@ -1149,6 +1633,7 @@ private fun StatementRowCard(
                                     onUpdateRow(row.copy(detectedType = EntryType.EXPENSE, suggestedCategoryId = cat.id, suggestedEmiLoanId = null))
                                 }
                             }
+                            StmtSmallActionPill("+ New", false, onClick = onRequestAddCategory)
                             if (emiLoans.any { it.active }) {
                                 StmtSmallActionPill(
                                     text = "📆 Loan EMI",
@@ -1200,6 +1685,7 @@ private fun StatementRowCard(
                                         onUpdateRow(row.copy(suggestedCategoryId = cat.id))
                                     }
                                 }
+                                StmtSmallActionPill("+ New", false, onClick = onRequestAddCategory)
                             }
                         }
                     }
@@ -1268,6 +1754,9 @@ private fun StatementRowCard(
                                             )
                                         }
                                     }
+                                    StmtSmallActionPill("+ Add Bank", false) {
+                                        onRequestAddInlineAccount(AccountKind.BANK, !row.rawRow.isCredit)
+                                    }
                                 }
                             }
                             EntryType.CARD_BILL_PAYMENT -> {
@@ -1283,6 +1772,15 @@ private fun StatementRowCard(
                                                 else row.copy(accountId = statementAccountId, targetAccountId = acc.id)
                                             )
                                         }
+                                    }
+                                    StmtSmallActionPill(
+                                        if (isCard) "+ Add Bank" else "+ Add Credit Card",
+                                        false,
+                                    ) {
+                                        onRequestAddInlineAccount(
+                                            if (isCard) AccountKind.BANK else AccountKind.CREDIT_CARD,
+                                            !isCard,
+                                        )
                                     }
                                 }
                             }
@@ -1321,14 +1819,99 @@ private fun StatementRowCard(
                     }
                 }
 
-                // Optional Trip attachment for expenses & refunds
-                if (timelines.isNotEmpty() && (row.detectedType == EntryType.EXPENSE || isIncomeRefund)) {
+                // Optional Trip attachment & Bill Split for expenses (& Trip for refunds)
+                if (row.detectedType == EntryType.EXPENSE || (timelines.isNotEmpty() && isIncomeRefund)) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        timelines.filter { !it.archived }.take(4).forEach { trip ->
-                            val attached = row.suggestedTimelineId == trip.id
-                            StmtSmallActionPill("${trip.emoji} ${trip.name}", attached) {
-                                onUpdateRow(row.copy(suggestedTimelineId = if (attached) null else trip.id))
+                        if (row.detectedType == EntryType.EXPENSE) {
+                            val splitLabel = if (row.splits.isNotEmpty()) "👥 Split · ${row.splits.size}" else "👥 Split bill"
+                            StmtSmallActionPill(splitLabel, showSplitEditor || row.splits.isNotEmpty()) {
+                                showSplitEditor = !showSplitEditor
                             }
+                        }
+                        if (timelines.isNotEmpty()) {
+                            timelines.filter { !it.archived }.take(4).forEach { trip ->
+                                val attached = row.suggestedTimelineId == trip.id
+                                StmtSmallActionPill("${trip.emoji} ${trip.name}", attached) {
+                                    onUpdateRow(row.copy(suggestedTimelineId = if (attached) null else trip.id))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Inline Bill Split Editor (Expense rows only — saved in drafts & committed as real EntrySplits!)
+                if (row.detectedType == EntryType.EXPENSE && showSplitEditor) {
+                    val totalRecov = row.splits.sumOf { it.amountMinor }
+                    val yourShare = row.rawRow.amountMinor - totalRecov
+                    val exceeds = totalRecov > row.rawRow.amountMinor
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(t.cardAlt)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Split with friends (equal by default)", style = MaterialTheme.typography.labelSmall, color = t.textMuted)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            people.filter { !it.archived }.forEach { p ->
+                                val picked = row.splits.any { it.personId == p.id }
+                                StmtSmallActionPill("${p.emoji} ${p.name}", picked) {
+                                    val nextIds = if (picked) {
+                                        row.splits.map { it.personId }.filter { it != p.id }
+                                    } else {
+                                        row.splits.map { it.personId } + p.id
+                                    }
+                                    val perShare = if (nextIds.isNotEmpty()) row.rawRow.amountMinor / (nextIds.size + 1) else 0L
+                                    onUpdateRow(
+                                        row.copy(
+                                            splits = nextIds.map { StatementRowSplit(it, perShare.coerceAtLeast(1L)) }
+                                        )
+                                    )
+                                }
+                            }
+                            StmtSmallActionPill("+ Add Person", false, onClick = onRequestAddPersonForSplit)
+                        }
+                        if (row.splits.isNotEmpty()) {
+                            row.splits.forEach { sp ->
+                                val person = peopleById[sp.personId] ?: return@forEach
+                                var amtText by remember(row.rowIndex, sp.personId, sp.amountMinor) {
+                                    mutableStateOf(MoneyFormat.formatPlainInput(sp.amountMinor, spec))
+                                }
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text("${person.emoji} ${person.name}", style = MaterialTheme.typography.labelMedium, color = t.text, modifier = Modifier.weight(1f))
+                                    OutlinedTextField(
+                                        value = amtText,
+                                        onValueChange = { raw ->
+                                            amtText = raw.filter { ch -> ch.isDigit() || ch == '.' }
+                                            val parsed = MoneyFormat.parseInputToMinor(amtText, spec)
+                                            if (parsed != null && parsed > 0L) {
+                                                onUpdateRow(
+                                                    row.copy(
+                                                        splits = row.splits.map {
+                                                            if (it.personId == sp.personId) it.copy(amountMinor = parsed) else it
+                                                        }
+                                                    )
+                                                )
+                                            }
+                                        },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        label = { Text(spec.symbol.trim()) },
+                                        modifier = Modifier.width(120.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                if (exceeds) "Recoverable exceeds total bill (${MoneyFormat.format(row.rawRow.amountMinor, spec)})"
+                                else "Your share: ${MoneyFormat.format(yourShare, spec)} · Recoverable: ${MoneyFormat.format(totalRecov, spec)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (exceeds) Palette.warning else t.accentStrong,
+                            )
                         }
                     }
                 }

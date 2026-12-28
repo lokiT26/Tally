@@ -217,16 +217,19 @@ fun InsightsScreen(
         }
     }
 
-    // Category Breakdown (Essential vs Lifestyle, net of Refunds)
+    // Category Breakdown (Essential vs Lifestyle, raw net of Refunds so cross-month refund surpluses show as negative)
     val categoryTotals = remember(monthEntries, categories, accountsById) {
         categories.mapNotNull { cat ->
             val gross = monthEntries.filter { it.type == EntryType.EXPENSE && it.categoryId == cat.id }.sumOf { it.personalExpenseMinor }
             val refunded = monthEntries.filter {
                 com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(it, accountsById) && it.categoryId == cat.id
             }.sumOf { it.baseAmountMinor }
-            val spent = (gross - refunded).coerceAtLeast(0L)
-            if (spent > 0L || (cat.monthlyBudgetMinor ?: 0L) > 0L) cat to spent else null
-        }.sortedByDescending { it.second }
+            val net = gross - refunded
+            if (net != 0L || (cat.monthlyBudgetMinor ?: 0L) > 0L) cat to net else null
+        }.sortedWith(
+            compareByDescending<Pair<Category, Long>> { it.second >= 0L }
+                .thenByDescending { it.second }
+        )
     }
 
     // 18-Week Mindful Spend Heatmap (net of Refunds; 90th-percentile scale so 1-off giant bills don't flatten normal days!)
@@ -429,7 +432,6 @@ fun InsightsScreen(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(t.cardAlt.copy(alpha = 0.55f))
-                                    .clickable { editingStream = st }
                                     .padding(horizontal = 12.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -553,25 +555,46 @@ fun InsightsScreen(
                             color = t.accentStrong
                         )
                     }
-                    val maxCat = maxOf(categoryTotals.maxOfOrNull { it.second } ?: 1L, monthLoanEmi, 1L)
+                    val maxCat = maxOf(categoryTotals.maxOfOrNull { kotlin.math.abs(it.second) } ?: 1L, monthLoanEmi, 1L)
                     categoryTotals.forEach { (cat, spent) ->
-                        val c = Palette.vivid.getOrElse(cat.colorIndex) { t.accentStrong }
-                        val ratio = if ((cat.monthlyBudgetMinor ?: 0L) > 0L) {
-                            (spent.toFloat() / cat.monthlyBudgetMinor!!.toFloat()).coerceIn(0f, 1f)
-                        } else {
-                            (spent.toFloat() / maxCat.toFloat()).coerceIn(0.04f, 1f)
+                        val isRefundSurplus = spent < 0L
+                        val c = if (isRefundSurplus) Palette.income else Palette.vivid.getOrElse(cat.colorIndex) { t.accentStrong }
+                        val ratio = when {
+                            spent <= 0L -> 0f
+                            (cat.monthlyBudgetMinor ?: 0L) > 0L ->
+                                (spent.toFloat() / cat.monthlyBudgetMinor!!.toFloat()).coerceIn(0f, 1f)
+                            else ->
+                                (spent.toFloat() / maxCat.toFloat()).coerceIn(0.04f, 1f)
                         }
                         Column {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("${cat.emoji} ${cat.name}", style = MaterialTheme.typography.titleSmall, color = t.text, modifier = Modifier.weight(1f))
-                                MoneyText(spent, style = MaterialTheme.typography.labelLarge, color = t.text)
-                                if ((cat.monthlyBudgetMinor ?: 0L) > 0L) {
+                                Text(
+                                    "${cat.emoji} ${cat.name}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = t.text,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (isRefundSurplus) {
+                                    Text(
+                                        "refund · ",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Palette.income,
+                                    )
+                                }
+                                MoneyText(
+                                    spent,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (isRefundSurplus) Palette.income else t.text,
+                                )
+                                if (!isRefundSurplus && (cat.monthlyBudgetMinor ?: 0L) > 0L) {
                                     Text(" / ${fmtMoney(cat.monthlyBudgetMinor!!, compact = true)}", style = MaterialTheme.typography.bodySmall, color = t.textMuted)
                                 }
                             }
                             Spacer(Modifier.height(4.dp))
                             Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50)).background(t.cardAlt)) {
-                                Box(Modifier.fillMaxWidth(ratio).fillMaxHeight().clip(RoundedCornerShape(50)).background(c))
+                                if (ratio > 0f) {
+                                    Box(Modifier.fillMaxWidth(ratio).fillMaxHeight().clip(RoundedCornerShape(50)).background(c))
+                                }
                             }
                         }
                     }

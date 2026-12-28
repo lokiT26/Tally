@@ -18,6 +18,11 @@ import com.lokesh.tally.util.PdfStatementParseOutcome
 import com.lokesh.tally.util.PdfStatementParser
 import com.lokesh.tally.util.PreparedStatementImport
 import com.lokesh.tally.util.PreparedStatementRow
+import com.lokesh.tally.util.SaveDraftResult
+import com.lokesh.tally.util.SavedStatementDraft
+import com.lokesh.tally.util.SavedStatementDraftSummary
+import com.lokesh.tally.util.StatementDraftStorage
+import com.lokesh.tally.util.StatementImportEngine
 import com.lokesh.tally.util.TimelineCalculator
 import com.lokesh.tally.util.TimelineSummary
 import kotlinx.coroutines.Dispatchers
@@ -75,12 +80,34 @@ data class DashboardMetrics(
     val upcomingItems: List<UpcomingDueItem> = emptyList(),
 )
 
-data class PendingIncomeSplitPrompt(
+data class PendingIncomeSplitOption(
+    val key: String,
+    val incomeEntryId: Long,
     val incomeTitle: String,
     val incomeAmountMinor: Long,
-    val stream: IncomeStream,
-    val steps: List<SplitAllocationStep>,
     val epochDay: Long,
+    val stream: IncomeStream,
+    val fundId: Long,
+    val percent: Int,
+    val amountMinor: Long,
+)
+
+data class PendingIncomeSplitGroup(
+    val incomeEntryId: Long,
+    val incomeTitle: String,
+    val incomeAmountMinor: Long,
+    val epochDay: Long,
+    val stream: IncomeStream,
+    val options: List<PendingIncomeSplitOption>,
+)
+
+data class PendingIncomeSplitPrompt(
+    val groups: List<PendingIncomeSplitGroup>,
+)
+
+data class DeletedStatementDraftUndo(
+    val draft: SavedStatementDraft,
+    val removedAccounts: List<Account>,
 )
 
 data class StatementImportUiState(
@@ -90,6 +117,10 @@ data class StatementImportUiState(
     val showPasswordDialog: Boolean = false,
     val passwordError: String? = null,
     val prepared: PreparedStatementImport? = null,
+    val activeDraftId: String? = null,
+    val restoredKeepCurrentBalance: Boolean? = null,
+    val createdAccountIdsInSession: Set<Long> = emptySet(),
+    val hasSessionChanges: Boolean = false,
 )
 
 /**
@@ -202,6 +233,21 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
 
     val pendingSplitPrompt = MutableStateFlow<PendingIncomeSplitPrompt?>(null)
     val statementImportState = MutableStateFlow(StatementImportUiState())
+    val savedStatementDrafts = MutableStateFlow<List<SavedStatementDraftSummary>>(emptyList())
+
+    init {
+        refreshSavedStatementDrafts()
+        viewModelScope.launch {
+            repo.cleanupOrphanStatementCreatedAccounts()
+        }
+    }
+
+    fun refreshSavedStatementDrafts() = viewModelScope.launch {
+        val list = withContext(Dispatchers.IO) {
+            StatementDraftStorage.listSummaries(getApplication())
+        }
+        savedStatementDrafts.value = list
+    }
 
     val metrics: StateFlow<DashboardMetrics> = combine(
         listOf(
@@ -538,58 +584,110 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         repo.settings.setLastAccountForFlow(resolvedEntry.type, resolvedEntry.accountId)
         onSavedWithId?.invoke(savedId)
 
-        // If logging brand-new Earned INCOME on a stream that has a saved Split Blueprint, offer 1-tap split!
-        // Never trigger Salary Split Blueprint prompts for Credit Card refunds/waivers or merchant refunds!
-        val entryAcc = resolvedEntry.accountId?.let { id -> accounts.value.firstOrNull { it.id == id } }
-        if (
-            isNewEntry &&
-            resolvedEntry.type == EntryType.INCOME &&
-            resolvedEntry.incomeStreamId != null &&
-            entryAcc?.kind != AccountKind.CREDIT_CARD &&
-            !com.lokesh.tally.util.IndianSmsEngine.isRefundLikeTitle(resolvedEntry.title)
-        ) {
-            val stream = incomeStreams.value.firstOrNull { it.id == resolvedEntry.incomeStreamId }
-            val steps = stream?.let { TallyRepository.parseSplitBlueprint(it.splitBlueprintJson) }.orEmpty()
-            if (stream != null && steps.isNotEmpty()) {
-                pendingSplitPrompt.value = PendingIncomeSplitPrompt(
-                    incomeTitle = resolvedEntry.title,
-                    incomeAmountMinor = resolvedEntry.baseAmountMinor,
-                    stream = stream,
-                    steps = steps,
-                    epochDay = resolvedEntry.epochDay,
-                )
-            }
+        // If logging brand-new Earned INCOME on a stream that has a saved Split Blueprint, offer unified split pop-up!
+        if (isNewEntry) {
+            offerIncomeSplitPromptForEntries(listOf(resolvedEntry.copy(id = savedId)))
         }
     }
 
-    fun confirmPendingIncomeSplit(onAppliedWithUndo: (Long) -> Unit) = viewModelScope.launch {
+    private fun offerIncomeSplitPromptForEntries(entries: List<LedgerEntry>) {
+        if (entries.isEmpty()) return
+        val accsById = accounts.value.associateBy { it.id }
+        val streamsById = incomeStreams.value.filter { !it.archived }.associateBy { it.id }
+        val activeFundIds = virtualFunds.value.filter { !it.archived }.map { it.id }.toSet()
+
+        val groups = entries.mapNotNull { entry ->
+            if (entry.type != EntryType.INCOME) return@mapNotNull null
+            val streamId = entry.incomeStreamId ?: return@mapNotNull null
+            val entryAcc = entry.accountId?.let { accsById[it] }
+            if (entryAcc?.kind == AccountKind.CREDIT_CARD) return@mapNotNull null
+            if (com.lokesh.tally.util.IndianSmsEngine.isRefundLikeTitle(entry.title)) return@mapNotNull null
+            val stream = streamsById[streamId] ?: return@mapNotNull null
+            val steps = TallyRepository.parseSplitBlueprint(stream.splitBlueprintJson)
+            val options = steps.mapNotNull { step ->
+                if (step.percent <= 0 || step.fundId !in activeFundIds) return@mapNotNull null
+                val amt = ((entry.baseAmountMinor.toDouble() * step.percent.toDouble()) / 100.0).roundToLong()
+                if (amt <= 0L) return@mapNotNull null
+                PendingIncomeSplitOption(
+                    key = "${entry.id}_${step.fundId}_${step.percent}",
+                    incomeEntryId = entry.id,
+                    incomeTitle = entry.title.ifBlank { stream.name },
+                    incomeAmountMinor = entry.baseAmountMinor,
+                    epochDay = entry.epochDay,
+                    stream = stream,
+                    fundId = step.fundId,
+                    percent = step.percent,
+                    amountMinor = amt,
+                )
+            }
+            if (options.isEmpty()) null else PendingIncomeSplitGroup(
+                incomeEntryId = entry.id,
+                incomeTitle = entry.title.ifBlank { stream.name },
+                incomeAmountMinor = entry.baseAmountMinor,
+                epochDay = entry.epochDay,
+                stream = stream,
+                options = options,
+            )
+        }
+        if (groups.isNotEmpty()) {
+            pendingSplitPrompt.value = PendingIncomeSplitPrompt(groups)
+        }
+    }
+
+    fun confirmSelectedIncomeSplits(
+        selectedKeys: Set<String>,
+        onAppliedWithUndo: (batchId: Long, totalMinor: Long) -> Unit,
+    ) = viewModelScope.launch {
         val prompt = pendingSplitPrompt.value ?: return@launch
         pendingSplitPrompt.value = null
+        val chosen = prompt.groups
+            .flatMap { it.options }
+            .filter { it.key in selectedKeys }
+        if (chosen.isEmpty()) return@launch
         val fundsMap = virtualFunds.value.associateBy { it.id }
-        val batchId = repo.applyIncomeSplitBlueprint(
-            incomeTitle = prompt.incomeTitle,
-            incomeAmountMinor = prompt.incomeAmountMinor,
-            steps = prompt.steps,
-            fundsById = fundsMap,
-            epochDay = prompt.epochDay,
-        )
-        if (batchId != null) onAppliedWithUndo(batchId)
+        val selections = chosen.map { opt ->
+            IncomeSplitSelectionItem(
+                incomeEntryId = opt.incomeEntryId,
+                incomeTitle = opt.incomeTitle,
+                epochDay = opt.epochDay,
+                fundId = opt.fundId,
+                percent = opt.percent,
+                amountMinor = opt.amountMinor,
+            )
+        }
+        val batchId = repo.applyIncomeSplitSelections(selections, fundsMap)
+        if (batchId != null) {
+            onAppliedWithUndo(batchId, chosen.sumOf { it.amountMinor })
+        }
     }
 
     fun dismissPendingIncomeSplit() {
         pendingSplitPrompt.value = null
     }
 
-    fun deleteEntry(entry: LedgerEntry) = viewModelScope.launch {
-        repo.deleteEntry(entry, deleteReceiptFile = false)
+    fun deleteEntry(
+        entry: LedgerEntry,
+        onDeleted: (List<LedgerEntry>) -> Unit = {},
+    ) = viewModelScope.launch {
+        val linkedAllocations = repo.deleteEntry(entry, deleteReceiptFile = false)
+        onDeleted(linkedAllocations)
     }
 
-    fun restoreEntry(item: EntryWithItems) = viewModelScope.launch {
-        repo.restoreEntry(item)
+    fun restoreEntry(
+        item: EntryWithItems,
+        linkedAllocations: List<LedgerEntry> = emptyList(),
+    ) = viewModelScope.launch {
+        repo.restoreEntry(item, linkedAllocations)
     }
 
     fun saveAccount(account: Account) = viewModelScope.launch { repo.saveAccount(account) }
     fun archiveAccount(account: Account) = viewModelScope.launch { repo.archiveAccount(account) }
+    fun removeAccount(account: Account, onRemoved: (VaultRemovalResult) -> Unit) = viewModelScope.launch {
+        onRemoved(repo.removeAccountSmart(account))
+    }
+    fun restoreAccount(account: Account, wasArchived: Boolean) = viewModelScope.launch {
+        repo.restoreRemovedAccount(account, wasArchived)
+    }
 
     fun payCardBill(fromLiquidId: Long, card: Account, amountMinor: Long) = viewModelScope.launch {
         repo.payCreditCardBill(fromLiquidId, card.id, amountMinor, card.name)
@@ -597,9 +695,21 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveVirtualFund(fund: VirtualFund) = viewModelScope.launch { repo.saveVirtualFund(fund) }
     fun archiveVirtualFund(fund: VirtualFund) = viewModelScope.launch { repo.archiveVirtualFund(fund) }
+    fun removeVirtualFund(fund: VirtualFund, onRemoved: (VaultRemovalResult) -> Unit) = viewModelScope.launch {
+        onRemoved(repo.removeVirtualFundSmart(fund))
+    }
+    fun restoreVirtualFund(fund: VirtualFund, wasArchived: Boolean) = viewModelScope.launch {
+        repo.restoreRemovedVirtualFund(fund, wasArchived)
+    }
 
     fun saveInvestment(inv: Investment) = viewModelScope.launch { repo.saveInvestment(inv) }
     fun archiveInvestment(inv: Investment) = viewModelScope.launch { repo.archiveInvestment(inv) }
+    fun removeInvestment(inv: Investment, onRemoved: (VaultRemovalResult) -> Unit) = viewModelScope.launch {
+        onRemoved(repo.removeInvestmentSmart(inv))
+    }
+    fun restoreInvestment(inv: Investment, wasArchived: Boolean) = viewModelScope.launch {
+        repo.restoreRemovedInvestment(inv, wasArchived)
+    }
 
     fun saveCategory(cat: Category) = viewModelScope.launch { repo.saveCategory(cat) }
     fun reorderCategories(orderedIds: List<Long>) = viewModelScope.launch { repo.reorderCategories(orderedIds) }
@@ -611,12 +721,24 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
 
     fun savePerson(person: Person) = viewModelScope.launch { repo.savePerson(person) }
     fun archivePerson(person: Person) = viewModelScope.launch { repo.archivePerson(person) }
+    fun removePerson(person: Person, onRemoved: (VaultRemovalResult) -> Unit) = viewModelScope.launch {
+        onRemoved(repo.removePersonSmart(person))
+    }
+    fun restorePerson(person: Person, wasArchived: Boolean) = viewModelScope.launch {
+        repo.restoreRemovedPerson(person, wasArchived)
+    }
     fun settlePerson(person: Person, accountId: Long, amountMinor: Long, theyPayYou: Boolean) = viewModelScope.launch {
         repo.recordPersonSettlement(person, accountId, amountMinor, theyPayYou)
     }
 
     fun saveEmiLoan(loan: EmiLoan) = viewModelScope.launch { repo.saveEmiLoan(loan) }
     fun deleteEmiLoan(loan: EmiLoan) = viewModelScope.launch { repo.deleteEmiLoan(loan) }
+    fun removeEmiLoan(loan: EmiLoan, onRemoved: (VaultRemovalResult) -> Unit) = viewModelScope.launch {
+        onRemoved(repo.removeEmiLoanWithUndoInfo(loan))
+    }
+    fun restoreEmiLoan(loan: EmiLoan, linkedEntryIds: List<Long>) = viewModelScope.launch {
+        repo.restoreRemovedEmiLoan(loan, linkedEntryIds)
+    }
     fun logEmiInstallment(loan: EmiLoan, accountId: Long) = viewModelScope.launch {
         repo.recordEmiInstallment(loan, accountId)
     }
@@ -656,9 +778,10 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     fun undoImportBatch(
         batchId: Long,
         restorePendingSmsIds: List<Long> = emptyList(),
+        revertOpeningAdjustments: Map<Long, Long> = emptyMap(),
         onDone: (Boolean) -> Unit = {},
     ) = viewModelScope.launch {
-        val ok = repo.undoImportBatchById(batchId, restorePendingSmsIds)
+        val ok = repo.undoImportBatchById(batchId, restorePendingSmsIds, revertOpeningAdjustments)
         onDone(ok)
     }
 
@@ -674,6 +797,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     fun resetToFreshSetup() = viewModelScope.launch {
         sessionUi.resetAll()
         repo.resetToFreshSetup()
+        savedStatementDrafts.value = emptyList()
     }
 
     fun setCurrencySpec(spec: CurrencySpec) = viewModelScope.launch { repo.settings.setCurrencySpec(spec) }
@@ -755,8 +879,11 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun confirmPendingSmsItem(item: PendingSmsItem, onConfirmed: (Long?) -> Unit = {}) = viewModelScope.launch {
-        val id = repo.confirmPendingSmsItem(item)
-        onConfirmed(id)
+        val savedEntry = repo.confirmPendingSmsItemReturningEntry(item)
+        onConfirmed(savedEntry?.id)
+        if (savedEntry != null) {
+            offerIncomeSplitPromptForEntries(listOf(savedEntry))
+        }
     }
 
     fun confirmBatchPendingSmsItems(
@@ -765,6 +892,9 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     ) = viewModelScope.launch {
         val result = repo.confirmBatchPendingSmsItems(items)
         onConfirmed(result)
+        if (result != null && result.committedEntries.isNotEmpty()) {
+            offerIncomeSplitPromptForEntries(result.committedEntries)
+        }
     }
 
     fun markPendingSmsConfirmedAfterQuickLog(
@@ -896,6 +1026,13 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun markStatementSessionEdited() {
+        val cur = statementImportState.value
+        if (!cur.hasSessionChanges) {
+            statementImportState.value = cur.copy(hasSessionChanges = true)
+        }
+    }
+
     fun reprepareStatement(
         overrideAccountId: Long?,
         fromEpochDay: Long?,
@@ -910,7 +1047,11 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             fromEpochDay = fromEpochDay,
             toEpochDay = toEpochDay,
         )
-        statementImportState.value = current.copy(isLoading = false, prepared = updated)
+        statementImportState.value = current.copy(
+            isLoading = false,
+            prepared = updated,
+            hasSessionChanges = true,
+        )
     }
 
     fun createAccountForStatement(
@@ -931,8 +1072,54 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             fromEpochDay = current.prepared?.fromEpochDay,
             toEpochDay = current.prepared?.toEpochDay,
         )
-        statementImportState.value = current.copy(isLoading = false, prepared = updated)
+        statementImportState.value = current.copy(
+            isLoading = false,
+            prepared = updated,
+            restoredKeepCurrentBalance = null,
+            createdAccountIdsInSession = current.createdAccountIdsInSession + newId,
+            hasSessionChanges = true,
+        )
         onCreated(customName.trim().ifBlank { statement.institutionName })
+    }
+
+    fun createInlineAccountForStatement(
+        name: String,
+        kind: String,
+        last4Digits: String = "",
+        openingOrLimitMinor: Long = 0L,
+        onCreated: (Long, String) -> Unit,
+    ) = viewModelScope.launch {
+        val cleanName = name.trim().ifBlank { if (kind == AccountKind.CREDIT_CARD) "Credit Card" else "Bank Account" }
+        val newId = repo.createInlineAccountForStatement(
+            name = cleanName,
+            kind = kind,
+            last4Digits = last4Digits,
+            openingOrLimitMinor = openingOrLimitMinor,
+        )
+        val current = statementImportState.value
+        statementImportState.value = current.copy(
+            createdAccountIdsInSession = current.createdAccountIdsInSession + newId,
+            hasSessionChanges = true,
+        )
+        onCreated(newId, cleanName)
+    }
+
+    fun createCategoryForStatement(
+        name: String,
+        emoji: String,
+        onCreated: (Long) -> Unit,
+    ) = viewModelScope.launch {
+        val clean = name.trim()
+        if (clean.isEmpty()) return@launch
+        val newId = repo.saveCategory(
+            Category(
+                name = clean,
+                emoji = emoji.ifBlank { "🏷️" },
+                colorIndex = 2,
+                isEssential = false,
+            )
+        )
+        onCreated(newId)
     }
 
     fun createInvestmentForStatement(
@@ -973,18 +1160,173 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         statementAccountId: Long,
         selectedRows: List<PreparedStatementRow>,
         statementLabel: String,
+        keepCurrentBalances: Boolean = false,
         onCommitted: (SmsBatchConfirmResult?, Int) -> Unit,
     ) = viewModelScope.launch {
+        val activeDraftId = statementImportState.value.activeDraftId
         val result = repo.commitPreparedStatementImport(
             statementAccountId = statementAccountId,
             selectedRows = selectedRows,
             statementLabel = statementLabel,
+            keepCurrentBalances = keepCurrentBalances,
         )
+        if (result != null && activeDraftId != null) {
+            withContext(Dispatchers.IO) {
+                StatementDraftStorage.deleteDraft(getApplication(), activeDraftId)
+            }
+            refreshSavedStatementDrafts()
+        }
         statementImportState.value = StatementImportUiState()
         onCommitted(result, selectedRows.size)
     }
 
-    fun dismissStatementImport() {
+    fun saveStatementDraft(
+        rows: List<PreparedStatementRow>,
+        keepCurrentBalance: Boolean,
+        overwriteDraftId: String? = null,
+        onResult: (SaveDraftResult) -> Unit,
+    ) = viewModelScope.launch {
+        val current = statementImportState.value
+        val basePrepared = current.prepared ?: return@launch
+        val updatedPrepared = basePrepared.copy(
+            rows = rows,
+            newCount = rows.count { it.duplicateStatus == com.lokesh.tally.util.StatementDuplicateStatus.NONE },
+            duplicateCount = rows.count { it.duplicateStatus != com.lokesh.tally.util.StatementDuplicateStatus.NONE },
+            selectedCount = rows.count { it.selected },
+        )
+        val draftId = current.activeDraftId ?: java.util.UUID.randomUUID().toString().replace("-", "").take(16)
+        val draft = SavedStatementDraft(
+            id = draftId,
+            savedAtMillis = System.currentTimeMillis(),
+            fileName = current.fileName.ifBlank { "Statement.pdf" },
+            prepared = updatedPrepared,
+            keepCurrentBalance = keepCurrentBalance,
+        )
+        val result = StatementDraftStorage.saveDraft(getApplication(), draft, overwriteDraftId = overwriteDraftId)
+        if (result is SaveDraftResult.Saved) {
+            statementImportState.value = current.copy(
+                prepared = updatedPrepared,
+                activeDraftId = result.summary.id,
+                restoredKeepCurrentBalance = keepCurrentBalance,
+                hasSessionChanges = false,
+            )
+            refreshSavedStatementDrafts()
+        }
+        onResult(result)
+    }
+
+    fun resumeStatementDraft(
+        draftId: String,
+        onError: (String) -> Unit = {},
+    ) = viewModelScope.launch {
+        statementImportState.value = StatementImportUiState(isLoading = true)
+        val draft = withContext(Dispatchers.IO) {
+            StatementDraftStorage.loadDraft(getApplication(), draftId)
+        }
+        if (draft == null) {
+            statementImportState.value = StatementImportUiState()
+            refreshSavedStatementDrafts()
+            onError("Saved draft could not be loaded")
+            return@launch
+        }
+        val activeAccs = accounts.value.filter { !it.archived }
+        val activeAccIds = activeAccs.map { it.id }.toSet()
+        val activeCatIds = categories.value.filter { !it.archived }.map { it.id }.toSet()
+        val activeStreamIds = incomeStreams.value.filter { !it.archived }.map { it.id }.toSet()
+        val activeInvIds = investments.value.filter { !it.archived }.map { it.id }.toSet()
+        val activeLoanIds = emiLoans.value.filter { it.active }.map { it.id }.toSet()
+        val activePersonIds = people.value.filter { !it.archived }.map { it.id }.toSet()
+        val activeTimelineIds = timelines.value.filter { !it.archived }.map { it.id }.toSet()
+        val activeCards = activeAccs.filter { it.kind == AccountKind.CREDIT_CARD }
+        val matchedAccId = draft.prepared.matchedAccountId?.takeIf { it in activeAccIds }
+        val matchedAcc = matchedAccId?.let { id -> activeAccs.firstOrNull { it.id == id } }
+        val isCard = (matchedAcc?.kind ?: draft.prepared.statement.detectedAccountKind) == AccountKind.CREDIT_CARD
+        val rawExisting = entriesWithItems.value.map { it.entry }
+
+        // Sanitize any stale/archived IDs created after the draft was saved so rows never get stuck un-importable
+        val sanitizedRows = draft.prepared.rows.map { r ->
+            r.copy(
+                accountId = r.accountId?.takeIf { it in activeAccIds } ?: matchedAccId,
+                targetAccountId = r.targetAccountId?.takeIf { it in activeAccIds },
+                suggestedCategoryId = r.suggestedCategoryId?.takeIf { it in activeCatIds },
+                suggestedStreamId = r.suggestedStreamId?.takeIf { it in activeStreamIds },
+                suggestedInvestmentId = r.suggestedInvestmentId?.takeIf { it in activeInvIds },
+                suggestedEmiLoanId = r.suggestedEmiLoanId?.takeIf { it in activeLoanIds },
+                suggestedPersonId = r.suggestedPersonId?.takeIf { it in activePersonIds },
+                suggestedTimelineId = r.suggestedTimelineId?.takeIf { it in activeTimelineIds },
+                splits = r.splits.filter { it.personId in activePersonIds && it.amountMinor > 0L },
+            )
+        }
+
+        val refreshedRows = withContext(Dispatchers.Default) {
+            StatementImportEngine.refreshDraftDuplicates(
+                draftRows = sanitizedRows,
+                statementAccountId = matchedAccId,
+                isCardStatement = isCard,
+                activeCards = activeCards,
+                existingEntries = rawExisting,
+            )
+        }
+        val balanceCheck = matchedAcc?.let {
+            StatementImportEngine.computeBalanceCheck(
+                statement = draft.prepared.statement,
+                targetAccount = it,
+                rows = refreshedRows,
+                existingEntries = rawExisting,
+            )
+        }
+        val refreshedPrepared = draft.prepared.copy(
+            matchedAccountId = matchedAccId,
+            rows = refreshedRows,
+            newCount = refreshedRows.count { it.duplicateStatus == com.lokesh.tally.util.StatementDuplicateStatus.NONE },
+            duplicateCount = refreshedRows.count { it.duplicateStatus != com.lokesh.tally.util.StatementDuplicateStatus.NONE },
+            selectedCount = refreshedRows.count { it.selected },
+            balanceCheck = balanceCheck,
+        )
+        statementImportState.value = StatementImportUiState(
+            isLoading = false,
+            fileName = draft.fileName,
+            prepared = refreshedPrepared,
+            activeDraftId = draft.id,
+            restoredKeepCurrentBalance = draft.keepCurrentBalance,
+            createdAccountIdsInSession = emptySet(),
+            hasSessionChanges = false,
+        )
+    }
+
+    fun deleteStatementDraft(
+        draftId: String,
+        onDeleted: (DeletedStatementDraftUndo?) -> Unit = {},
+    ) = viewModelScope.launch {
+        val snapshot = withContext(Dispatchers.IO) {
+            StatementDraftStorage.loadDraft(getApplication(), draftId).also {
+                StatementDraftStorage.deleteDraft(getApplication(), draftId)
+            }
+        }
+        if (statementImportState.value.activeDraftId == draftId) {
+            statementImportState.value = statementImportState.value.copy(activeDraftId = null)
+        }
+        val removedAccounts = repo.cleanupOrphanStatementCreatedAccountsReturningDeleted()
+        refreshSavedStatementDrafts()
+        onDeleted(snapshot?.let { DeletedStatementDraftUndo(it, removedAccounts) })
+    }
+
+    fun restoreDeletedStatementDraft(undo: DeletedStatementDraftUndo) = viewModelScope.launch {
+        if (undo.removedAccounts.isNotEmpty()) {
+            repo.restoreDeletedStatementCreatedAccounts(undo.removedAccounts)
+        }
+        StatementDraftStorage.saveDraft(getApplication(), undo.draft)
+        refreshSavedStatementDrafts()
+    }
+
+    fun dismissStatementImport(discarded: Boolean = true) {
+        val current = statementImportState.value
+        val candidates = current.createdAccountIdsInSession + listOfNotNull(current.prepared?.matchedAccountId)
         statementImportState.value = StatementImportUiState()
+        if (discarded && candidates.isNotEmpty()) {
+            viewModelScope.launch {
+                repo.cleanupOrphanStatementCreatedAccounts(candidates)
+            }
+        }
     }
 }

@@ -28,6 +28,22 @@ import kotlin.math.roundToLong
 data class SmsBatchConfirmResult(
     val batchId: Long,
     val confirmedPendingIds: List<Long>,
+    val openingBalanceAdjustments: Map<Long, Long> = emptyMap(),
+    val committedEntries: List<LedgerEntry> = emptyList(),
+)
+
+data class IncomeSplitSelectionItem(
+    val incomeEntryId: Long,
+    val incomeTitle: String,
+    val epochDay: Long,
+    val fundId: Long,
+    val percent: Int,
+    val amountMinor: Long,
+)
+
+data class VaultRemovalResult(
+    val keptHistory: Boolean,
+    val deletedLinkedEmiEntryIds: List<Long> = emptyList(),
 )
 
 class TallyRepository private constructor(val appContext: Context) {
@@ -57,6 +73,8 @@ class TallyRepository private constructor(val appContext: Context) {
                 INSTANCE ?: TallyRepository(context.applicationContext).also { INSTANCE = it }
             }
         }
+
+        fun splitSourceRef(incomeEntryId: Long): String = "split_src:$incomeEntryId"
 
         fun buildSearchableText(
             entry: LedgerEntry,
@@ -623,6 +641,9 @@ class TallyRepository private constructor(val appContext: Context) {
         }
         settings.setCurrencySpec(currencySpec)
         settings.setDefaultAccountId(createdBankId ?: createdCashId)
+        if (createdBankId != null) {
+            settings.markAccountBalanceAdjusted(createdBankId, Dates.todayEpochDay())
+        }
         settings.completeOnboarding(userName, hasSample = false, capMinor = monthlySpendCapMinor, useCap = useMonthlyCap)
         TallyReminders.rescheduleAll(appContext, this@TallyRepository)
     }
@@ -997,6 +1018,7 @@ class TallyRepository private constructor(val appContext: Context) {
             seedDefaultCategoriesAndStreamsInternal()
         }
         ReceiptStorage.receiptsDir(appContext).listFiles()?.forEach { runCatching { it.delete() } }
+        com.lokesh.tally.util.StatementDraftStorage.clearAllDrafts(appContext)
         TallyReminders.rescheduleAll(appContext, this@TallyRepository)
         settings.resetOnboardingForFreshStart()
     }
@@ -1251,7 +1273,7 @@ class TallyRepository private constructor(val appContext: Context) {
             searchableText = buildSearchableText(entry, cleanItems),
             isSample = false,
         )
-        db.withTransaction {
+        val savedEntryId = db.withTransaction {
             val id = if (prepared.id == 0L) {
                 dao.insertEntry(prepared)
             } else {
@@ -1277,19 +1299,33 @@ class TallyRepository private constructor(val appContext: Context) {
             reconcileAllBalancesInternal()
             id
         }
+        prepared.accountId?.let { settings.removeStatementCreatedAccountId(it) }
+        prepared.targetAccountId?.let { settings.removeStatementCreatedAccountId(it) }
+        savedEntryId
     }
 
-    suspend fun deleteEntry(entry: LedgerEntry, deleteReceiptFile: Boolean = false) = withContext(Dispatchers.IO) {
-        db.withTransaction {
+    suspend fun deleteEntry(entry: LedgerEntry, deleteReceiptFile: Boolean = false): List<LedgerEntry> = withContext(Dispatchers.IO) {
+        val deletedLinkedAllocations = db.withTransaction {
+            val linked = if (entry.type == EntryType.INCOME && entry.id > 0L) {
+                val ref = splitSourceRef(entry.id)
+                dao.getLinkedFundAllocations(ref).also {
+                    if (it.isNotEmpty()) dao.deleteLinkedFundAllocations(ref)
+                }
+            } else emptyList()
             dao.deleteEntryById(entry.id)
             reconcileAllBalancesInternal()
+            linked
         }
         if (deleteReceiptFile && !entry.attachmentPath.isNullOrBlank()) {
             ReceiptStorage.deleteIfUnused(appContext, entry.attachmentPath)
         }
+        deletedLinkedAllocations
     }
 
-    suspend fun restoreEntry(item: EntryWithItems) = withContext(Dispatchers.IO) {
+    suspend fun restoreEntry(
+        item: EntryWithItems,
+        linkedAllocations: List<LedgerEntry> = emptyList(),
+    ) = withContext(Dispatchers.IO) {
         db.withTransaction {
             val restoredId = dao.insertEntry(item.entry)
             dao.deleteLineItemsForEntry(restoredId)
@@ -1304,6 +1340,9 @@ class TallyRepository private constructor(val appContext: Context) {
             if (item.splits.isNotEmpty()) {
                 dao.insertEntrySplits(item.splits.map { it.copy(id = 0, entryId = restoredId) })
             }
+            linkedAllocations.forEach { alloc ->
+                dao.insertEntry(alloc)
+            }
             reconcileAllBalancesInternal()
         }
     }
@@ -1311,11 +1350,15 @@ class TallyRepository private constructor(val appContext: Context) {
     // ---------- Accounts, Credit Cards, Virtual Funds, Investments, People & EMIs ----------
 
     suspend fun saveAccount(account: Account): Long = withContext(Dispatchers.IO) {
+        var balanceAdjusted = false
         val id = db.withTransaction {
             val clean = account.copy(
                 last4Digits = account.last4Digits.filter { it.isDigit() }.takeLast(4),
                 isSample = false,
             )
+            val prev = if (clean.id != 0L) dao.getAllAccounts().firstOrNull { it.id == clean.id } else null
+            balanceAdjusted = (clean.id == 0L && clean.openingBalanceMinor != 0L) ||
+                (prev != null && prev.openingBalanceMinor != clean.openingBalanceMinor)
             val savedId = if (clean.id == 0L) dao.insertAccount(clean) else {
                 dao.updateAccount(clean)
                 clean.id
@@ -1332,6 +1375,13 @@ class TallyRepository private constructor(val appContext: Context) {
             reconcileAllBalancesInternal()
             savedId
         }
+        if (balanceAdjusted) {
+            settings.markAccountBalanceAdjusted(id, Dates.todayEpochDay())
+        }
+        if (account.id != 0L) {
+            // User explicitly edited/saved this account in Vaults — graduate from orphan auto-cleanup!
+            settings.removeStatementCreatedAccountId(id)
+        }
         TallyReminders.rescheduleAll(appContext, this@TallyRepository)
         id
     }
@@ -1339,6 +1389,52 @@ class TallyRepository private constructor(val appContext: Context) {
     suspend fun archiveAccount(account: Account) = withContext(Dispatchers.IO) {
         db.withTransaction {
             dao.updateAccount(account.copy(archived = true))
+            reconcileAllBalancesInternal()
+        }
+        TallyReminders.rescheduleAll(appContext, this@TallyRepository)
+    }
+
+    suspend fun removeAccountSmart(account: Account): VaultRemovalResult = withContext(Dispatchers.IO) {
+        val draftReferenced = hasDraftReferencingAccountInternal(account.id)
+        val curSettings = settings.current()
+        var keptHistory = false
+        var fallbackLiquidId: Long? = null
+        db.withTransaction {
+            val allEntries = dao.getAllEntriesChronological()
+            val allRules = dao.getAllRecurringRules()
+            val allLoans = dao.getAllEmiLoans()
+            val hasRefs = draftReferenced ||
+                allEntries.any { it.accountId == account.id || it.targetAccountId == account.id } ||
+                allRules.any { it.accountId == account.id || it.targetAccountId == account.id } ||
+                allLoans.any { it.linkedCardAccountId == account.id }
+            if (hasRefs) {
+                dao.updateAccount(account.copy(archived = true))
+                keptHistory = true
+            } else {
+                dao.deleteAccount(account)
+                keptHistory = false
+            }
+            if (curSettings.defaultAccountId == account.id) {
+                fallbackLiquidId = dao.getAllAccounts()
+                    .firstOrNull { !it.archived && AccountKind.isLiquid(it.kind) && it.id != account.id }
+                    ?.id
+            }
+            reconcileAllBalancesInternal()
+        }
+        if (!keptHistory) {
+            settings.removeStatementCreatedAccountId(account.id)
+        }
+        if (curSettings.defaultAccountId == account.id) {
+            settings.setDefaultAccountId(fallbackLiquidId)
+        }
+        TallyReminders.rescheduleAll(appContext, this@TallyRepository)
+        VaultRemovalResult(keptHistory = keptHistory)
+    }
+
+    suspend fun restoreRemovedAccount(account: Account, wasArchived: Boolean) = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            val restored = account.copy(archived = false)
+            if (wasArchived) dao.updateAccount(restored) else dao.insertAccount(restored)
             reconcileAllBalancesInternal()
         }
         TallyReminders.rescheduleAll(appContext, this@TallyRepository)
@@ -1382,35 +1478,55 @@ class TallyRepository private constructor(val appContext: Context) {
         }
     }
 
-    suspend fun applyIncomeSplitBlueprint(
-        incomeTitle: String,
-        incomeAmountMinor: Long,
-        steps: List<SplitAllocationStep>,
+    suspend fun removeVirtualFundSmart(fund: VirtualFund): VaultRemovalResult = withContext(Dispatchers.IO) {
+        val keptHistory = db.withTransaction {
+            val hasRefs = dao.getAllEntriesChronological().any { it.virtualFundId == fund.id } ||
+                dao.getAllRecurringRules().any { it.virtualFundId == fund.id }
+            if (hasRefs) dao.updateVirtualFund(fund.copy(archived = true)) else dao.deleteVirtualFund(fund)
+            reconcileAllBalancesInternal()
+            hasRefs
+        }
+        VaultRemovalResult(keptHistory = keptHistory)
+    }
+
+    suspend fun restoreRemovedVirtualFund(fund: VirtualFund, wasArchived: Boolean) = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            val restored = fund.copy(archived = false)
+            if (wasArchived) dao.updateVirtualFund(restored) else dao.insertVirtualFund(restored)
+            reconcileAllBalancesInternal()
+        }
+    }
+
+    suspend fun applyIncomeSplitSelections(
+        selections: List<IncomeSplitSelectionItem>,
         fundsById: Map<Long, VirtualFund>,
-        epochDay: Long = Dates.todayEpochDay(),
     ): Long? = withContext(Dispatchers.IO) {
-        val valid = steps.filter { it.percent > 0 && fundsById.containsKey(it.fundId) }
-        if (valid.isEmpty() || incomeAmountMinor <= 0L) return@withContext null
+        val valid = selections.filter { it.amountMinor > 0L && fundsById.containsKey(it.fundId) }
+        if (valid.isEmpty()) return@withContext null
 
         db.withTransaction {
+            val summaryTitle = if (valid.size == 1) {
+                "Income split for ${valid.first().incomeTitle}"
+            } else {
+                "Income splits (${valid.size} allocations)"
+            }
             val batchId = dao.insertImportBatch(
                 ImportBatch(
                     source = "INCOME_SPLIT",
-                    summary = "Income split for $incomeTitle",
+                    summary = summaryTitle,
                     entryCount = valid.size,
                 )
             )
-            for (step in valid) {
-                val allocMinor = ((incomeAmountMinor.toDouble() * step.percent.toDouble()) / 100.0).roundToLong()
-                if (allocMinor <= 0L) continue
-                val fund = fundsById[step.fundId] ?: continue
+            for (sel in valid) {
+                val fund = fundsById[sel.fundId] ?: continue
                 val entry = LedgerEntry(
                     type = EntryType.FUND_ALLOCATION,
-                    amountMinor = allocMinor,
-                    baseAmountMinor = allocMinor,
-                    title = "${step.percent}% Split → ${fund.name}",
-                    note = "From $incomeTitle",
-                    epochDay = epochDay,
+                    amountMinor = sel.amountMinor,
+                    baseAmountMinor = sel.amountMinor,
+                    title = "${sel.percent}% Split → ${fund.name}",
+                    note = "From ${sel.incomeTitle}",
+                    referenceId = if (sel.incomeEntryId > 0L) splitSourceRef(sel.incomeEntryId) else "",
+                    epochDay = sel.epochDay,
                     timeMinutes = Dates.nowMinutes(),
                     virtualFundId = fund.id,
                     importBatchId = batchId,
@@ -1420,6 +1536,30 @@ class TallyRepository private constructor(val appContext: Context) {
             reconcileAllBalancesInternal()
             batchId
         }
+    }
+
+    suspend fun applyIncomeSplitBlueprint(
+        incomeTitle: String,
+        incomeAmountMinor: Long,
+        steps: List<SplitAllocationStep>,
+        fundsById: Map<Long, VirtualFund>,
+        epochDay: Long = Dates.todayEpochDay(),
+        sourceIncomeEntryId: Long = 0L,
+    ): Long? {
+        val selections = steps.mapNotNull { step ->
+            if (step.percent <= 0 || !fundsById.containsKey(step.fundId)) return@mapNotNull null
+            val allocMinor = ((incomeAmountMinor.toDouble() * step.percent.toDouble()) / 100.0).roundToLong()
+            if (allocMinor <= 0L) return@mapNotNull null
+            IncomeSplitSelectionItem(
+                incomeEntryId = sourceIncomeEntryId,
+                incomeTitle = incomeTitle,
+                epochDay = epochDay,
+                fundId = step.fundId,
+                percent = step.percent,
+                amountMinor = allocMinor,
+            )
+        }
+        return applyIncomeSplitSelections(selections, fundsById)
     }
 
     suspend fun saveInvestment(investment: Investment): Long = withContext(Dispatchers.IO) {
@@ -1437,6 +1577,25 @@ class TallyRepository private constructor(val appContext: Context) {
 
     suspend fun archiveInvestment(inv: Investment) = withContext(Dispatchers.IO) {
         dao.updateInvestment(inv.copy(archived = true))
+    }
+
+    suspend fun removeInvestmentSmart(inv: Investment): VaultRemovalResult = withContext(Dispatchers.IO) {
+        val keptHistory = db.withTransaction {
+            val hasRefs = dao.getAllEntriesChronological().any { it.investmentId == inv.id } ||
+                dao.getAllRecurringRules().any { it.investmentId == inv.id }
+            if (hasRefs) dao.updateInvestment(inv.copy(archived = true)) else dao.deleteInvestment(inv)
+            reconcileAllBalancesInternal()
+            hasRefs
+        }
+        VaultRemovalResult(keptHistory = keptHistory)
+    }
+
+    suspend fun restoreRemovedInvestment(inv: Investment, wasArchived: Boolean) = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            val restored = inv.copy(archived = false)
+            if (wasArchived) dao.updateInvestment(restored) else dao.insertInvestment(restored)
+            reconcileAllBalancesInternal()
+        }
     }
 
     suspend fun saveCategory(category: Category): Long = withContext(Dispatchers.IO) {
@@ -1501,6 +1660,25 @@ class TallyRepository private constructor(val appContext: Context) {
         dao.updatePerson(person.copy(archived = true))
     }
 
+    suspend fun removePersonSmart(person: Person): VaultRemovalResult = withContext(Dispatchers.IO) {
+        val keptHistory = db.withTransaction {
+            val hasRefs = dao.getAllEntriesChronological().any { it.personId == person.id } ||
+                dao.getAllEntrySplits().any { it.personId == person.id }
+            if (hasRefs) dao.updatePerson(person.copy(archived = true)) else dao.deletePerson(person)
+            reconcileAllBalancesInternal()
+            hasRefs
+        }
+        VaultRemovalResult(keptHistory = keptHistory)
+    }
+
+    suspend fun restoreRemovedPerson(person: Person, wasArchived: Boolean) = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            val restored = person.copy(archived = false)
+            if (wasArchived) dao.updatePerson(restored) else dao.insertPerson(restored)
+            reconcileAllBalancesInternal()
+        }
+    }
+
     suspend fun findOrCreatePersonByName(name: String): Long = withContext(Dispatchers.IO) {
         val trimmed = name.trim()
         val existing = dao.getAllPeople().firstOrNull { !it.archived && it.name.equals(trimmed, ignoreCase = true) }
@@ -1551,6 +1729,31 @@ class TallyRepository private constructor(val appContext: Context) {
             dao.deleteEmiLoan(loan)
             reconcileAllBalancesInternal()
         }
+    }
+
+    suspend fun removeEmiLoanWithUndoInfo(loan: EmiLoan): VaultRemovalResult = withContext(Dispatchers.IO) {
+        val linkedIds = db.withTransaction {
+            val ids = dao.getAllEntriesChronological().filter { it.emiLoanId == loan.id }.map { it.id }
+            dao.deleteEmiLoan(loan)
+            reconcileAllBalancesInternal()
+            ids
+        }
+        TallyReminders.rescheduleAll(appContext, this@TallyRepository)
+        VaultRemovalResult(keptHistory = linkedIds.isNotEmpty(), deletedLinkedEmiEntryIds = linkedIds)
+    }
+
+    suspend fun restoreRemovedEmiLoan(loan: EmiLoan, linkedEntryIds: List<Long>) = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            val restoredId = dao.insertEmiLoan(loan)
+            if (linkedEntryIds.isNotEmpty()) {
+                val idSet = linkedEntryIds.toSet()
+                dao.getAllEntriesChronological()
+                    .filter { it.id in idSet }
+                    .forEach { e -> dao.updateEntry(e.copy(emiLoanId = restoredId)) }
+            }
+            reconcileAllBalancesInternal()
+        }
+        TallyReminders.rescheduleAll(appContext, this@TallyRepository)
     }
 
     suspend fun recordEmiInstallment(
@@ -1711,15 +1914,29 @@ class TallyRepository private constructor(val appContext: Context) {
     suspend fun undoImportBatchById(
         batchId: Long,
         restorePendingSmsIds: List<Long> = emptyList(),
+        revertOpeningAdjustments: Map<Long, Long> = emptyMap(),
     ): Boolean = withContext(Dispatchers.IO) {
         val batch = dao.getImportBatchById(batchId) ?: return@withContext false
         db.withTransaction {
             // INVARIANT: Must deleteEntriesByImportBatch BEFORE deleteImportBatch because
             // LedgerEntry.importBatchId has ForeignKey(..., onDelete = ForeignKey.SET_NULL).
+            val batchIncomes = dao.getAllEntriesChronological()
+                .filter { it.importBatchId == batch.id && it.type == EntryType.INCOME }
+            batchIncomes.forEach { inc ->
+                dao.deleteLinkedFundAllocations(splitSourceRef(inc.id))
+            }
             dao.deleteEntriesByImportBatch(batch.id)
             dao.deleteImportBatch(batch)
             if (restorePendingSmsIds.isNotEmpty()) {
                 dao.updatePendingSmsStatusByIds(restorePendingSmsIds, PendingSmsStatus.PENDING)
+            }
+            if (revertOpeningAdjustments.isNotEmpty()) {
+                val accountsById = dao.getAllAccounts().associateBy { it.id }
+                for ((accId, appliedShift) in revertOpeningAdjustments) {
+                    if (appliedShift == 0L) continue
+                    val acc = accountsById[accId] ?: continue
+                    dao.updateAccount(acc.copy(openingBalanceMinor = acc.openingBalanceMinor - appliedShift))
+                }
             }
             reconcileAllBalancesInternal()
         }
@@ -1729,6 +1946,7 @@ class TallyRepository private constructor(val appContext: Context) {
 
     suspend fun undoConfirmedSmsEntry(entryId: Long, pendingSmsId: Long): Boolean = withContext(Dispatchers.IO) {
         db.withTransaction {
+            dao.deleteLinkedFundAllocations(splitSourceRef(entryId))
             dao.deleteEntryById(entryId)
             dao.updatePendingSmsStatus(pendingSmsId, PendingSmsStatus.PENDING)
             reconcileAllBalancesInternal()
@@ -2512,6 +2730,8 @@ class TallyRepository private constructor(val appContext: Context) {
         if (pruneOrphanReceipts) {
             pruneUnreferencedReceiptFilesInternal(minAgeMillis = 0L)
         }
+        com.lokesh.tally.util.StatementDraftStorage.clearAllDrafts(appContext)
+        settings.clearAccountBalanceAdjustedDays()
 
         root.optJSONObject("settings")?.let { sObj ->
             val defaults = AppSettings()
@@ -3318,12 +3538,12 @@ class TallyRepository private constructor(val appContext: Context) {
     /**
      * Commits a single user-approved [PendingSmsItem] into `ledger_entries` and updates account balances.
      */
-    suspend fun confirmPendingSmsItem(item: PendingSmsItem): Long? = withContext(Dispatchers.IO) {
+    suspend fun confirmPendingSmsItemReturningEntry(item: PendingSmsItem): LedgerEntry? = withContext(Dispatchers.IO) {
         val spec = settings.current().currencySpec
         if (!isPendingSmsReadyToConfirm(item, spec.code)) return@withContext null
         if (item.matchedAccountId == null) return@withContext null
 
-        val savedEntryId = db.withTransaction {
+        val savedEntry = db.withTransaction {
             if (item.detectedType.startsWith("IOU_")) {
                 val peopleById = dao.getAllPeople().filter { !it.archived }.associateBy { it.id }
                 if (validatePendingSmsIouError(item, peopleById, spec) != null) return@withTransaction null
@@ -3335,7 +3555,8 @@ class TallyRepository private constructor(val appContext: Context) {
                 fallbackCategoryId = fallbackCatId,
                 validTimelineIds = validTimelineIds,
             )
-            val id = dao.insertEntry(entry.copy(searchableText = buildSearchableText(entry, emptyList())))
+            val searchable = buildSearchableText(entry, emptyList())
+            val id = dao.insertEntry(entry.copy(searchableText = searchable))
             dao.updatePendingSmsStatus(item.id, PendingSmsStatus.CONFIRMED)
             propagateConfirmedCounterpartyToOtherPendingInternal(
                 confirmedRawBody = item.rawBody,
@@ -3348,13 +3569,18 @@ class TallyRepository private constructor(val appContext: Context) {
                 confirmedStreamId = entry.incomeStreamId,
             )
             reconcileAllBalancesInternal()
-            id
+            entry.copy(id = id, searchableText = searchable)
         }
-        if (savedEntryId != null) {
+        if (savedEntry != null) {
+            savedEntry.accountId?.let { settings.removeStatementCreatedAccountId(it) }
+            savedEntry.targetAccountId?.let { settings.removeStatementCreatedAccountId(it) }
             TallyReminders.rescheduleAll(appContext, this@TallyRepository)
         }
-        savedEntryId
+        savedEntry
     }
+
+    suspend fun confirmPendingSmsItem(item: PendingSmsItem): Long? =
+        confirmPendingSmsItemReturningEntry(item)?.id
 
     /**
      * Commits all user-approved ready [items] in one atomic batch (with 1-tap Undo support via `ImportBatch`).
@@ -3379,19 +3605,30 @@ class TallyRepository private constructor(val appContext: Context) {
                     entryCount = ready.size,
                 )
             )
+            val insertedEntries = mutableListOf<LedgerEntry>()
             for (item in ready) {
                 val entry = buildLedgerEntryFromPendingSms(
                     item, spec.code, batchId = batchId,
                     fallbackCategoryId = fallbackCatId,
                     validTimelineIds = validTimelineIds,
                 )
-                dao.insertEntry(entry.copy(searchableText = buildSearchableText(entry, emptyList())))
+                val searchable = buildSearchableText(entry, emptyList())
+                val id = dao.insertEntry(entry.copy(searchableText = searchable))
+                insertedEntries.add(entry.copy(id = id, searchableText = searchable))
                 dao.updatePendingSmsStatus(item.id, PendingSmsStatus.CONFIRMED)
             }
             reconcileAllBalancesInternal()
-            SmsBatchConfirmResult(batchId = batchId, confirmedPendingIds = ready.map { it.id })
+            SmsBatchConfirmResult(
+                batchId = batchId,
+                confirmedPendingIds = ready.map { it.id },
+                committedEntries = insertedEntries,
+            )
         }
         if (result != null) {
+            result.committedEntries.forEach { e ->
+                e.accountId?.let { settings.removeStatementCreatedAccountId(it) }
+                e.targetAccountId?.let { settings.removeStatementCreatedAccountId(it) }
+            }
             TallyReminders.rescheduleAll(appContext, this@TallyRepository)
         }
         result
@@ -3640,8 +3877,7 @@ class TallyRepository private constructor(val appContext: Context) {
         val isCard = statement.detectedAccountKind == AccountKind.CREDIT_CARD
         val cleanLast4 = statement.accountLast4.filter { it.isDigit() }.takeLast(4)
         val resolvedName = customName.trim().ifBlank {
-            val base = statement.institutionName.ifBlank { if (isCard) "Credit Card" else "Bank Account" }
-            if (cleanLast4.length == 4 && !base.contains(cleanLast4)) "$base ••$cleanLast4" else base
+            statement.institutionName.ifBlank { if (isCard) "Credit Card" else "Bank Account" }
         }
         var promoteToDefaultBank = false
         val newAccId = db.withTransaction {
@@ -3677,16 +3913,143 @@ class TallyRepository private constructor(val appContext: Context) {
                 )
             )
         }
+        settings.addStatementCreatedAccountId(newAccId)
         if (promoteToDefaultBank) {
             settings.setDefaultAccountId(newAccId)
         }
         newAccId
     }
 
+    suspend fun createInlineAccountForStatement(
+        name: String,
+        kind: String,
+        last4Digits: String = "",
+        openingOrLimitMinor: Long = 0L,
+    ): Long = withContext(Dispatchers.IO) {
+        val s = settings.current()
+        val isCard = kind == AccountKind.CREDIT_CARD
+        val cleanLast4 = last4Digits.filter { it.isDigit() }.takeLast(4)
+        val cleanName = name.trim().ifBlank { if (isCard) "Credit Card" else "Bank Account" }
+        val newAccId = db.withTransaction {
+            val allAccounts = dao.getAllAccounts()
+            val nextOrder = (allAccounts.maxOfOrNull { it.sortOrder } ?: -1) + 1
+            val initVal = if (isCard) 0L else openingOrLimitMinor
+            val limitVal = if (isCard) openingOrLimitMinor.coerceAtLeast(0L) else 0L
+            dao.insertAccount(
+                Account(
+                    name = cleanName,
+                    kind = if (isCard) AccountKind.CREDIT_CARD else AccountKind.BANK,
+                    emoji = if (isCard) "💳" else "🏦",
+                    colorIndex = if (isCard) 1 else 3,
+                    last4Digits = cleanLast4,
+                    currencyCode = s.currencyCode,
+                    openingBalanceMinor = initVal,
+                    cachedBalanceMinor = initVal,
+                    creditLimitMinor = limitVal,
+                    billingDayOfMonth = if (isCard) 18 else null,
+                    dueDayOfMonth = if (isCard) 7 else null,
+                    includeInLiquid = !isCard,
+                    sortOrder = nextOrder,
+                )
+            )
+        }
+        settings.addStatementCreatedAccountId(newAccId)
+        newAccId
+    }
+
+    /**
+     * Safely deletes accounts originally created inside Statement Review when they remain completely orphaned:
+     * zero ledger entries, zero recurring rules, zero EMI loans, zero saved statement drafts referencing them,
+     * and never explicitly edited/saved in Vaults.
+     */
+    private fun hasDraftReferencingAccountInternal(accountId: Long): Boolean {
+        return com.lokesh.tally.util.StatementDraftStorage.listSummaries(appContext).any { summary ->
+            val draft = com.lokesh.tally.util.StatementDraftStorage.loadDraft(appContext, summary.id) ?: return@any false
+            draft.prepared.matchedAccountId == accountId ||
+                draft.prepared.rows.any { it.accountId == accountId || it.targetAccountId == accountId }
+        }
+    }
+
+    suspend fun cleanupOrphanStatementCreatedAccounts(candidateIds: Set<Long>? = null): Int =
+        cleanupOrphanStatementCreatedAccountsReturningDeleted(candidateIds).size
+
+    suspend fun cleanupOrphanStatementCreatedAccountsReturningDeleted(
+        candidateIds: Set<Long>? = null,
+    ): List<Account> = withContext(Dispatchers.IO) {
+        val curSettings = settings.current()
+        val tracked = curSettings.statementCreatedAccountIds
+        if (tracked.isEmpty()) return@withContext emptyList()
+        val targets = if (candidateIds != null) tracked intersect candidateIds else tracked
+        if (targets.isEmpty()) return@withContext emptyList()
+
+        val draftReferencedAccIds = buildSet {
+            com.lokesh.tally.util.StatementDraftStorage.listSummaries(appContext).forEach { summary ->
+                val draft = com.lokesh.tally.util.StatementDraftStorage.loadDraft(appContext, summary.id) ?: return@forEach
+                draft.prepared.matchedAccountId?.let { add(it) }
+                draft.prepared.rows.forEach { r ->
+                    r.accountId?.let { add(it) }
+                    r.targetAccountId?.let { add(it) }
+                }
+            }
+        }
+
+        val deletedAccounts = mutableListOf<Account>()
+        val deletedIds = mutableSetOf<Long>()
+        val missingIds = mutableSetOf<Long>()
+        var fallbackLiquidId: Long? = null
+
+        db.withTransaction {
+            val allAccounts = dao.getAllAccounts()
+            val allEntries = dao.getAllEntriesChronological()
+            val allRules = dao.getAllRecurringRules()
+            val allLoans = dao.getAllEmiLoans()
+
+            for (accId in targets) {
+                if (accId in draftReferencedAccIds) continue
+                val acc = allAccounts.firstOrNull { it.id == accId }
+                if (acc == null) {
+                    missingIds.add(accId)
+                    continue
+                }
+                val hasEntry = allEntries.any { it.accountId == accId || it.targetAccountId == accId }
+                val hasRule = allRules.any { it.accountId == accId || it.targetAccountId == accId }
+                val hasLoan = allLoans.any { it.linkedCardAccountId == accId }
+                if (!hasEntry && !hasRule && !hasLoan) {
+                    dao.deleteAccount(acc)
+                    deletedAccounts.add(acc)
+                    deletedIds.add(accId)
+                }
+            }
+            if (deletedIds.isNotEmpty() && curSettings.defaultAccountId in deletedIds) {
+                fallbackLiquidId = allAccounts
+                    .firstOrNull { !it.archived && AccountKind.isLiquid(it.kind) && it.id !in deletedIds }
+                    ?.id
+            }
+        }
+
+        if (deletedIds.isNotEmpty() || missingIds.isNotEmpty()) {
+            settings.setStatementCreatedAccountIds(tracked - deletedIds - missingIds)
+        }
+        if (curSettings.defaultAccountId in deletedIds) {
+            settings.setDefaultAccountId(fallbackLiquidId)
+        }
+        deletedAccounts
+    }
+
+    suspend fun restoreDeletedStatementCreatedAccounts(accounts: List<Account>) = withContext(Dispatchers.IO) {
+        if (accounts.isEmpty()) return@withContext
+        db.withTransaction {
+            accounts.forEach { acc -> dao.insertAccount(acc.copy(archived = false)) }
+            reconcileAllBalancesInternal()
+        }
+        accounts.forEach { acc -> settings.addStatementCreatedAccountId(acc.id) }
+    }
+
     suspend fun commitPreparedStatementImport(
         statementAccountId: Long,
         selectedRows: List<com.lokesh.tally.util.PreparedStatementRow>,
         statementLabel: String = "",
+        keepCurrentBalances: Boolean = false,
     ): SmsBatchConfirmResult? = withContext(Dispatchers.IO) {
         val spec = settings.current().currencySpec
         val ready = selectedRows.filter { isStatementRowReadyToConfirm(it, statementAccountId) }
@@ -3730,6 +4093,16 @@ class TallyRepository private constructor(val appContext: Context) {
                     "$baseSearch $extraTokens".trim()
                 } else baseSearch
                 val insertedId = dao.insertEntry(baseEntry.copy(searchableText = finalSearch))
+                if (row.detectedType == EntryType.EXPENSE && row.splits.isNotEmpty()) {
+                    val cleanSplits = row.splits.filter { it.personId in peopleById.keys && it.amountMinor > 0L }
+                    if (cleanSplits.isNotEmpty()) {
+                        dao.insertEntrySplits(
+                            cleanSplits.map { sp ->
+                                EntrySplit(entryId = insertedId, personId = sp.personId, amountMinor = sp.amountMinor)
+                            }
+                        )
+                    }
+                }
                 insertedEntries.add(baseEntry.copy(id = insertedId, searchableText = finalSearch))
             }
 
@@ -3744,10 +4117,39 @@ class TallyRepository private constructor(val appContext: Context) {
                 dao.updatePendingSmsStatusByIds(syncedPendingIds, PendingSmsStatus.CONFIRMED)
             }
 
+            // Historical backfill protection: counter-shift openingBalanceMinor on every affected account
+            // so importing an older statement adds full Ledger/Insights history without corrupting current balances.
+            val appliedOpeningShifts = mutableMapOf<Long, Long>()
+            if (keepCurrentBalances) {
+                val accountsById = dao.getAllAccounts().associateBy { it.id }
+                val deltasByAcc = com.lokesh.tally.util.StatementImportEngine.computeSelectedAccountDeltas(
+                    statementAccountId = statementAccountId,
+                    selectedRows = validated,
+                    accountsById = accountsById,
+                )
+                for ((accId, delta) in deltasByAcc) {
+                    if (delta == 0L) continue
+                    val acc = accountsById[accId] ?: continue
+                    val shift = -delta
+                    dao.updateAccount(acc.copy(openingBalanceMinor = acc.openingBalanceMinor + shift))
+                    appliedOpeningShifts[accId] = shift
+                }
+            }
+
             reconcileAllBalancesInternal()
-            SmsBatchConfirmResult(batchId = batchId, confirmedPendingIds = syncedPendingIds)
+            SmsBatchConfirmResult(
+                batchId = batchId,
+                confirmedPendingIds = syncedPendingIds,
+                openingBalanceAdjustments = appliedOpeningShifts,
+                committedEntries = insertedEntries,
+            )
         }
         if (result != null) {
+            settings.removeStatementCreatedAccountId(statementAccountId)
+            result.committedEntries.forEach { e ->
+                e.accountId?.let { settings.removeStatementCreatedAccountId(it) }
+                e.targetAccountId?.let { settings.removeStatementCreatedAccountId(it) }
+            }
             TallyReminders.rescheduleAll(appContext, this@TallyRepository)
         }
         result
@@ -3773,6 +4175,10 @@ class TallyRepository private constructor(val appContext: Context) {
             row.detectedType == EntryType.ACCOUNT_TRANSFER ||
             row.detectedType == EntryType.CARD_BILL_PAYMENT
         ) row.targetAccountId else null
+        val cleanSplits = if (row.detectedType == EntryType.EXPENSE) {
+            row.splits.filter { it.personId > 0L && it.amountMinor > 0L }
+        } else emptyList()
+        val totalSplitRecoverable = cleanSplits.sumOf { it.amountMinor }.coerceAtMost(row.rawRow.amountMinor)
 
         return LedgerEntry(
             type = row.detectedType,
@@ -3792,7 +4198,12 @@ class TallyRepository private constructor(val appContext: Context) {
             } else null,
             incomeStreamId = if (row.detectedType == EntryType.INCOME && !isIncomeRefund) row.suggestedStreamId else null,
             investmentId = if (row.detectedType == EntryType.INVEST_BUY || row.detectedType == EntryType.INVEST_SELL) row.suggestedInvestmentId else null,
-            personId = if (row.detectedType.startsWith("IOU_")) row.suggestedPersonId else null,
+            personId = when {
+                row.detectedType.startsWith("IOU_") -> row.suggestedPersonId
+                row.detectedType == EntryType.EXPENSE && cleanSplits.isNotEmpty() -> cleanSplits.first().personId
+                else -> null
+            },
+            splitRecoverableMinor = totalSplitRecoverable,
             emiLoanId = if (row.detectedType == EntryType.LOAN_EMI_PAYMENT) row.suggestedEmiLoanId else null,
             timelineId = resolvedTimelineId,
             importBatchId = batchId,
@@ -3847,6 +4258,10 @@ fun isStatementRowReadyToConfirm(
     }
     if (row.detectedType.startsWith("IOU_") && row.suggestedPersonId == null) {
         return false
+    }
+    if (row.detectedType == EntryType.EXPENSE && row.splits.isNotEmpty()) {
+        if (row.splits.any { it.personId <= 0L || it.amountMinor <= 0L }) return false
+        if (row.splits.sumOf { it.amountMinor } > row.rawRow.amountMinor) return false
     }
     return true
 }

@@ -31,8 +31,10 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.*
@@ -50,8 +52,11 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -67,6 +72,7 @@ import com.lokesh.tally.ui.components.*
 import com.lokesh.tally.ui.screens.*
 import com.lokesh.tally.ui.theme.TallyTheme
 import com.lokesh.tally.ui.theme.tally
+import com.lokesh.tally.util.Dates
 import com.lokesh.tally.util.MoneyFormat
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -261,6 +267,7 @@ private fun TallyRootApp(
     val pendingSplit by vm.pendingSplitPrompt.collectAsStateWithLifecycle()
     val pendingSmsItems by vm.pendingSmsItems.collectAsStateWithLifecycle()
     val statementImport by vm.statementImportState.collectAsStateWithLifecycle()
+    val savedStatementDrafts by vm.savedStatementDrafts.collectAsStateWithLifecycle()
     val timelines by vm.timelines.collectAsStateWithLifecycle()
     val timelineSummaries by vm.timelineSummaries.collectAsStateWithLifecycle()
     val activeTimelineSummary by vm.activeTimelineSummary.collectAsStateWithLifecycle()
@@ -383,8 +390,12 @@ private fun TallyRootApp(
     }
 
     fun deleteEntryWithUndo(item: EntryWithItems) {
-        vm.deleteEntry(item.entry)
-        showUndoSnackbar("Entry deleted") { vm.restoreEntry(item) }
+        vm.deleteEntry(item.entry) { deletedLinkedAllocations ->
+            val msg = if (deletedLinkedAllocations.isNotEmpty()) {
+                "Entry & linked fund split deleted"
+            } else "Entry deleted"
+            showUndoSnackbar(msg) { vm.restoreEntry(item, deletedLinkedAllocations) }
+        }
     }
 
     AmbientBackground {
@@ -491,13 +502,23 @@ private fun TallyRootApp(
                         }
                         vm.saveAccount(acc)
                     },
-                    onArchiveAccount = { vm.archiveAccount(it) },
+                    onArchiveAccount = { acc ->
+                        vm.removeAccount(acc) { res ->
+                            val msg = if (res.keptHistory) "Removed ${acc.name} · past transactions kept" else "Removed ${acc.name}"
+                            showUndoSnackbar(msg) { vm.restoreAccount(acc, res.keptHistory) }
+                        }
+                    },
                     onPayCardBill = { fromId, card, amt ->
                         vm.payCardBill(fromId, card, amt)
                         showUndoSnackbar("Paid ${card.name} bill")
                     },
                     onSaveFund = { vm.saveVirtualFund(it) },
-                    onArchiveFund = { vm.archiveVirtualFund(it) },
+                    onArchiveFund = { fund ->
+                        vm.removeVirtualFund(fund) { res ->
+                            val msg = if (res.keptHistory) "Removed ${fund.name} · past transactions kept" else "Removed ${fund.name}"
+                            showUndoSnackbar(msg) { vm.restoreVirtualFund(fund, res.keptHistory) }
+                        }
+                    },
                     onMoveFundAmount = { fund, amt, isAlloc ->
                         vm.saveEntryWithOptionalSplitPrompt(
                             entry = LedgerEntry(
@@ -512,15 +533,30 @@ private fun TallyRootApp(
                         )
                     },
                     onSaveInvestment = { vm.saveInvestment(it) },
-                    onArchiveInvestment = { vm.archiveInvestment(it) },
+                    onArchiveInvestment = { inv ->
+                        vm.removeInvestment(inv) { res ->
+                            val msg = if (res.keptHistory) "Removed ${inv.name} · past transactions kept" else "Removed ${inv.name}"
+                            showUndoSnackbar(msg) { vm.restoreInvestment(inv, res.keptHistory) }
+                        }
+                    },
                     onSavePerson = { vm.savePerson(it) },
-                    onArchivePerson = { vm.archivePerson(it) },
+                    onArchivePerson = { person ->
+                        vm.removePerson(person) { res ->
+                            val msg = if (res.keptHistory) "Removed ${person.name} · past transactions kept" else "Removed ${person.name}"
+                            showUndoSnackbar(msg) { vm.restorePerson(person, res.keptHistory) }
+                        }
+                    },
                     onSettlePerson = { person, accId, amt, theyPayYou ->
                         vm.settlePerson(person, accId, amt, theyPayYou)
                         showUndoSnackbar("Settled with ${person.name}")
                     },
                     onSaveEmiLoan = { vm.saveEmiLoan(it) },
-                    onDeleteEmiLoan = { vm.deleteEmiLoan(it) },
+                    onDeleteEmiLoan = { loan ->
+                        vm.removeEmiLoan(loan) { res ->
+                            val msg = if (res.keptHistory) "Removed ${loan.title} · past transactions kept" else "Removed ${loan.title}"
+                            showUndoSnackbar(msg) { vm.restoreEmiLoan(loan, res.deletedLinkedEmiEntryIds) }
+                        }
+                    },
                     onLogEmiInstallment = { loan, accId ->
                         vm.logEmiInstallment(loan, accId)
                         showUndoSnackbar("Logged ${loan.title} EMI")
@@ -644,6 +680,23 @@ private fun TallyRootApp(
                         activeTimelineSummary = activeTimelineSummary,
                         onOpenTripsManager = { showTripsManager = true },
                         onImportPdfStatement = { pdfStatementLauncher.launch(arrayOf("application/pdf")) },
+                        savedStatementDrafts = savedStatementDrafts,
+                        onResumeStatementDraft = { draftId ->
+                            vm.resumeStatementDraft(draftId) { err ->
+                                showUndoSnackbar(err)
+                            }
+                        },
+                        onDeleteStatementDraft = { draftId ->
+                            vm.deleteStatementDraft(draftId) { undo ->
+                                if (undo != null) {
+                                    showUndoSnackbar("Draft deleted") {
+                                        vm.restoreDeletedStatementDraft(undo)
+                                    }
+                                } else {
+                                    showUndoSnackbar("Draft deleted")
+                                }
+                            }
+                        },
                         onEnsureNotificationPermission = ::ensureNotificationPermission,
                         onResetAllData = {
                             tab = 0
@@ -655,6 +708,211 @@ private fun TallyRootApp(
                     )
                     else -> {}
                 }
+            }
+        }
+
+        // Full-Screen SMS Review & Confirm Overlay Page (sits above Tabs & Settings/Search; snackbar Dialog floats above it)
+        AnimatedVisibility(
+            visible = showSmsReviewSheet,
+            enter = slideInVertically(spring(dampingRatio = 0.9f, stiffness = 500f)) { it / 6 } + fadeIn(),
+            exit = slideOutVertically(tween(180)) { it / 6 } + fadeOut(tween(180)),
+        ) {
+            SmsReviewSheet(
+                pendingItems = pendingSmsItems,
+                accounts = accounts,
+                categories = categories,
+                streams = streams,
+                investments = investments,
+                emiLoans = emiLoans,
+                people = people,
+                timelines = timelines,
+                activeTimeline = activeTimelineSummary?.timeline,
+                existingEntries = entries,
+                onUpdateDraft = { vm.updatePendingSmsDraft(it) },
+                onLinkLast4ToAccount = { accId, l4, asTarget ->
+                    vm.linkLast4ToAccountAndMatchPending(accId, l4, asTarget)
+                },
+                onCreateAccountFromSms = { pendingId, asTarget, name, kind, last4, openingOrLimitMinor ->
+                    vm.createAccountFromSmsReviewAndLink(
+                        pendingItemId = pendingId,
+                        asTarget = asTarget,
+                        name = name,
+                        kind = kind,
+                        last4Digits = last4,
+                        openingOrLimitMinor = openingOrLimitMinor,
+                        currencyCode = s.currencyCode,
+                    ) { createdName ->
+                        showUndoSnackbar("Created & linked $createdName")
+                    }
+                },
+                onCreateInvestmentFromSms = { pendingId, name, assetClass, emoji, existingPrincipalMinor ->
+                    vm.createInvestmentFromSmsReviewAndLink(
+                        pendingItemId = pendingId,
+                        name = name,
+                        assetClass = assetClass,
+                        emoji = emoji,
+                        existingPrincipalMinor = existingPrincipalMinor,
+                        currencyCode = s.currencyCode,
+                    ) { createdName ->
+                        showUndoSnackbar("Created & linked $createdName")
+                    }
+                },
+                onCreatePersonFromSms = { pendingId, name ->
+                    vm.createPersonFromSmsReviewAndLink(pendingId, name) { created ->
+                        showUndoSnackbar("Added & linked $created")
+                    }
+                },
+                onConfirmItem = { item ->
+                    if (pendingSmsItems.size <= 1) {
+                        showSmsReviewSheet = false
+                    }
+                    vm.confirmPendingSmsItem(item) { savedId ->
+                        if (savedId != null) {
+                            showUndoSnackbar("Confirmed ${item.suggestedTitle}") {
+                                vm.undoConfirmedSmsEntry(savedId, item.id)
+                            }
+                        }
+                    }
+                },
+                onConfirmAllReady = { readyList ->
+                    if (readyList.size >= pendingSmsItems.size) {
+                        showSmsReviewSheet = false
+                    }
+                    vm.confirmBatchPendingSmsItems(readyList) { result ->
+                        if (result != null && result.confirmedPendingIds.isNotEmpty()) {
+                            val n = result.confirmedPendingIds.size
+                            showUndoSnackbar("Confirmed $n SMS ${if (n == 1) "entry" else "entries"}") {
+                                vm.undoImportBatch(result.batchId, restorePendingSmsIds = result.confirmedPendingIds)
+                            }
+                        }
+                    }
+                },
+                onEditInQuickLog = { item ->
+                    showSmsReviewSheet = false
+                    pendingSmsBeingEdited = item
+                    val needsFx = item.requiresManualCurrencyConversion(s.currencyCode)
+                    val prefillAmount = if (needsFx) 0L else item.amountMinor
+                    val isIncomeRefund = item.detectedType == EntryType.INCOME &&
+                        (item.isCreditCardHint || item.suggestedStreamId == null)
+                    editingEntry = EntryWithItems(
+                        entry = LedgerEntry(
+                            id = 0L,
+                            type = item.detectedType,
+                            amountMinor = prefillAmount,
+                            currencyCode = s.currencyCode,
+                            baseAmountMinor = prefillAmount,
+                            title = item.suggestedTitle,
+                            merchantOrPerson = if (item.detectedType == EntryType.EXPENSE) {
+                                com.lokesh.tally.util.TitleTagParser.extract(item.suggestedTitle).place
+                            } else "",
+                            referenceId = item.referenceId,
+                            rawSms = com.lokesh.tally.util.IndianSmsEngine.formatStoredRawSms(item.sender, item.rawBody),
+                            epochDay = item.epochDay,
+                            accountId = item.matchedAccountId,
+                            targetAccountId = item.matchedTargetAccountId,
+                            categoryId = if (item.detectedType == EntryType.EXPENSE || isIncomeRefund) item.suggestedCategoryId else null,
+                            incomeStreamId = if (item.detectedType == EntryType.INCOME && !isIncomeRefund) item.suggestedStreamId else null,
+                            investmentId = item.suggestedInvestmentId,
+                            personId = item.suggestedPersonId,
+                            emiLoanId = item.suggestedEmiLoanId,
+                            timelineId = item.suggestedTimelineId,
+                        )
+                    )
+                },
+                onDismissItem = { item ->
+                    if (pendingSmsItems.size <= 1) {
+                        showSmsReviewSheet = false
+                    }
+                    vm.dismissPendingSmsItem(item.id)
+                    showUndoSnackbar("Ignored ${item.suggestedTitle.ifBlank { "SMS" }}") {
+                        vm.restoreDismissedPendingSmsItem(item.id)
+                    }
+                },
+                onMuteSender = { sender ->
+                    vm.muteSmsSenderAndDismissPending(sender)
+                    showUndoSnackbar("Muted sender ${com.lokesh.tally.util.IndianSmsEngine.extractSenderCore(sender)}")
+                },
+                onShowHint = { hint -> showUndoSnackbar(hint) },
+                onDismissSheet = { showSmsReviewSheet = false },
+            )
+        }
+
+        // Full-Screen PDF Statement Review Overlay Page (highest priority overlay; snackbar Dialog floats above it)
+        val lastPreparedStmt = remember { mutableStateOf(statementImport.prepared) }.also {
+            if (statementImport.prepared != null) it.value = statementImport.prepared
+        }.value
+        AnimatedVisibility(
+            visible = statementImport.prepared != null,
+            enter = slideInVertically(spring(dampingRatio = 0.9f, stiffness = 500f)) { it / 6 } + fadeIn(),
+            exit = slideOutVertically(tween(180)) { it / 6 } + fadeOut(tween(180)),
+        ) {
+            if (lastPreparedStmt != null) {
+                StatementReviewSheet(
+                    fileName = statementImport.fileName,
+                    prepared = lastPreparedStmt,
+                    isLoading = statementImport.isLoading,
+                    accounts = accounts,
+                    categories = categories,
+                    streams = streams,
+                    investments = investments,
+                    emiLoans = emiLoans,
+                    people = people,
+                    timelines = timelines,
+                    existingEntries = entries,
+                    accountBalanceAdjustedDays = s.accountBalanceAdjustedDays,
+                    initialKeepCurrentBalance = statementImport.restoredKeepCurrentBalance,
+                    activeDraftId = statementImport.activeDraftId,
+                    hasSessionChanges = statementImport.hasSessionChanges,
+                    createdAccountIdsInSession = statementImport.createdAccountIdsInSession,
+                    onMarkSessionEdited = { vm.markStatementSessionEdited() },
+                    onChangeScope = { overrideAccId, fromDay, toDay ->
+                        vm.reprepareStatement(overrideAccId, fromDay, toDay)
+                    },
+                    onCreateAccount = { stmt, name, openingOrLimit ->
+                        vm.createAccountForStatement(stmt, name, openingOrLimit) { createdName ->
+                            showUndoSnackbar("Created & linked $createdName")
+                        }
+                    },
+                    onCreateInlineAccount = { name, kind, last4, balOrLimit, onCreated ->
+                        vm.createInlineAccountForStatement(name, kind, last4, balOrLimit, onCreated)
+                    },
+                    onCreateCategory = { name, emoji, onCreated ->
+                        vm.createCategoryForStatement(name, emoji, onCreated)
+                    },
+                    onCreateInvestment = { name, assetClass, emoji, principal, onCreated ->
+                        vm.createInvestmentForStatement(name, assetClass, emoji, principal, onCreated)
+                    },
+                    onCreatePerson = { name, onCreated ->
+                        vm.createPersonForStatement(name, onCreated)
+                    },
+                    onSaveDraft = { editedRows, keepCurrent, overwriteDraftId, onResult ->
+                        vm.saveStatementDraft(editedRows, keepCurrent, overwriteDraftId, onResult)
+                    },
+                    onCommit = { statementAccountId, selectedRows, statementLabel, keepCurrentBalances ->
+                        vm.commitPreparedStatement(
+                            statementAccountId = statementAccountId,
+                            selectedRows = selectedRows,
+                            statementLabel = statementLabel,
+                            keepCurrentBalances = keepCurrentBalances,
+                        ) { result, _ ->
+                            if (result != null) {
+                                val n = selectedRows.size
+                                val suffix = if (keepCurrentBalances) " · balance unchanged" else ""
+                                showUndoSnackbar("Imported $n statement ${if (n == 1) "entry" else "entries"}$suffix") {
+                                    vm.undoImportBatch(
+                                        batchId = result.batchId,
+                                        restorePendingSmsIds = result.confirmedPendingIds,
+                                        revertOpeningAdjustments = result.openingBalanceAdjustments,
+                                    )
+                                }
+                            } else {
+                                showUndoSnackbar("Nothing imported")
+                            }
+                        }
+                    },
+                    onShowHint = { hint -> showUndoSnackbar(hint) },
+                    onDismiss = { discarded -> vm.dismissStatementImport(discarded) },
+                )
             }
         }
 
@@ -683,6 +941,8 @@ private fun TallyRootApp(
             ) {
                 val parentView = LocalView.current.parent
                 val dialogWindow = (parentView as? DialogWindowProvider)?.window
+                val density = LocalDensity.current
+                val bottomOffsetPx = with(density) { (if (hasModalOrOverlay) 20.dp else 96.dp).roundToPx() }
                 SideEffect {
                     (parentView as? View)?.elevation = 0f
                     dialogWindow?.let { w ->
@@ -694,11 +954,14 @@ private fun TallyRootApp(
                         )
                         w.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
                         w.setWindowAnimations(0)
-                        w.setLayout(
-                            WindowManager.LayoutParams.MATCH_PARENT,
-                            WindowManager.LayoutParams.WRAP_CONTENT
-                        )
-                        w.setGravity(Gravity.BOTTOM)
+                        // Lift the Dialog window itself above the bottom navigation bar + "+" FAB so its hit-box
+                        // NEVER intercepts taps on bottom navigation items while a snackbar is visible.
+                        val lp = w.attributes
+                        lp.gravity = Gravity.BOTTOM
+                        lp.y = bottomOffsetPx
+                        lp.width = WindowManager.LayoutParams.MATCH_PARENT
+                        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                        w.attributes = lp
                     }
                 }
                 val offsetX = remember(activeSnackbarData) { Animatable(0f) }
@@ -709,11 +972,7 @@ private fun TallyRootApp(
                     Modifier
                         .fillMaxWidth()
                         .wrapContentHeight()
-                        .padding(
-                            bottom = if (hasModalOrOverlay) 20.dp else 96.dp,
-                            start = 16.dp,
-                            end = 16.dp,
-                        )
+                        .padding(horizontal = 16.dp)
                         .offset { IntOffset(offsetX.value.roundToInt(), 0) }
                         .graphicsLayer { alpha = (1f - abs(offsetX.value) / 420f).coerceIn(0f, 1f) }
                         .draggable(
@@ -829,42 +1088,173 @@ private fun TallyRootApp(
         )
     }
 
-    // 1-Tap Income Stream Split Blueprint Prompt
+    // Unified Interactive Income Split Allocation Pop-up (Manual QuickLog + Single SMS + Batch SMS)
+    // Strictly defaults to NO: all fund rows start UNCHECKED; Back / outside tap / Skip / force-close allocates nothing.
     pendingSplit?.let { prompt ->
-        val fundsMap = funds.associateBy { it.id }
+        val fundsMap = remember(funds) { funds.associateBy { it.id } }
+        val allOptions = remember(prompt) { prompt.groups.flatMap { it.options } }
+        var selectedKeys by remember(prompt) { mutableStateOf(emptySet<String>()) }
+        val selectedTotalMinor = remember(allOptions, selectedKeys) {
+            allOptions.filter { it.key in selectedKeys }.sumOf { it.amountMinor }
+        }
+        val titleText = if (prompt.groups.size == 1) {
+            val g = prompt.groups.first()
+            "Allocate ${g.stream.emoji} ${g.stream.name}?"
+        } else {
+            "Allocate ${prompt.groups.size} Income Splits?"
+        }
         AlertDialog(
             onDismissRequest = { vm.dismissPendingIncomeSplit() },
             containerColor = t.card,
             shape = RoundedCornerShape(28.dp),
-            title = { Text("Apply ${prompt.stream.emoji} ${prompt.stream.name} Split?") },
+            title = { Text(titleText) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Distribute portions of ${MoneyFormat.format(prompt.incomeAmountMinor, s.currencySpec)} into your Purpose Funds:",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = t.textMuted
-                    )
-                    prompt.steps.forEach { step ->
-                        val fn = fundsMap[step.fundId] ?: return@forEach
-                        val amt = ((prompt.incomeAmountMinor.toDouble() * step.percent.toDouble()) / 100.0).roundToLong()
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("${fn.emoji} ${fn.name} (${step.percent}%)", style = MaterialTheme.typography.titleSmall, color = t.text)
-                            MoneyText(amt, style = MaterialTheme.typography.labelLarge, color = t.accentStrong)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            "Select which funds to allocate to:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = t.textMuted,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (allOptions.size >= 2) {
+                            val allChecked = selectedKeys.size == allOptions.size
+                            Text(
+                                if (allChecked) "Clear" else "Select all",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = t.accentStrong,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        selectedKeys = if (allChecked) emptySet() else allOptions.map { it.key }.toSet()
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        prompt.groups.forEach { group ->
+                            val groupKeys = group.options.map { it.key }.toSet()
+                            val groupAllSelected = groupKeys.all { it in selectedKeys }
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(t.cardAlt)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            "${group.stream.emoji} ${group.incomeTitle}",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = t.text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            "${MoneyFormat.format(group.incomeAmountMinor, s.currencySpec)} · ${Dates.formatDayLabel(group.epochDay)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = t.textMuted,
+                                        )
+                                    }
+                                    if (group.options.size >= 2) {
+                                        Text(
+                                            if (groupAllSelected) "None" else "All",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = t.accentStrong,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    selectedKeys = if (groupAllSelected) {
+                                                        selectedKeys - groupKeys
+                                                    } else {
+                                                        selectedKeys + groupKeys
+                                                    }
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                                group.options.forEach { opt ->
+                                    val fn = fundsMap[opt.fundId] ?: return@forEach
+                                    val checked = opt.key in selectedKeys
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (checked) t.accentSoft else t.card)
+                                            .clickable {
+                                                selectedKeys = if (checked) selectedKeys - opt.key else selectedKeys + opt.key
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Checkbox(
+                                            checked = checked,
+                                            onCheckedChange = { isChecked ->
+                                                selectedKeys = if (isChecked) selectedKeys + opt.key else selectedKeys - opt.key
+                                            },
+                                            colors = CheckboxDefaults.colors(
+                                                checkedColor = t.accentStrong,
+                                                uncheckedColor = t.textFaint,
+                                            ),
+                                            modifier = Modifier.size(30.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            "${fn.emoji} ${fn.name} (${opt.percent}%)",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                            color = t.text,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        MoneyText(opt.amountMinor, style = MaterialTheme.typography.labelMedium, color = t.accentStrong)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             },
             confirmButton = {
+                val count = selectedKeys.size
                 Button(
+                    enabled = count > 0,
                     onClick = {
-                        vm.confirmPendingIncomeSplit { batchId ->
-                            showUndoSnackbar("Split allocated to Funds ✓") {
+                        vm.confirmSelectedIncomeSplits(selectedKeys) { batchId, totalMinor ->
+                            showUndoSnackbar("Allocated ${MoneyFormat.format(totalMinor, s.currencySpec)} to Funds ✓") {
                                 vm.undoImportBatch(batchId)
                             }
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
-                ) { Text("Split Now", color = Color.White) }
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = t.accentStrong,
+                        disabledContainerColor = t.cardAlt,
+                    ),
+                ) {
+                    Text(
+                        if (count == 0) "Allocate" else "Allocate ${MoneyFormat.format(selectedTotalMinor, s.currencySpec)} ($count)",
+                        color = if (count > 0) Color.White else t.textFaint,
+                    )
+                }
             },
             dismissButton = {
                 TextButton(onClick = { vm.dismissPendingIncomeSplit() }) { Text("Skip") }
@@ -941,127 +1331,6 @@ private fun TallyRootApp(
 
     previewReceiptPath?.let { path ->
         ReceiptPhotoDialog(relativePath = path, onDismiss = { previewReceiptPath = null })
-    }
-
-    if (showSmsReviewSheet) {
-        SmsReviewSheet(
-            pendingItems = pendingSmsItems,
-            accounts = accounts,
-            categories = categories,
-            streams = streams,
-            investments = investments,
-            emiLoans = emiLoans,
-            people = people,
-            timelines = timelines,
-            activeTimeline = activeTimelineSummary?.timeline,
-            existingEntries = entries,
-            onUpdateDraft = { vm.updatePendingSmsDraft(it) },
-            onLinkLast4ToAccount = { accId, l4, asTarget ->
-                vm.linkLast4ToAccountAndMatchPending(accId, l4, asTarget)
-            },
-            onCreateAccountFromSms = { pendingId, asTarget, name, kind, last4, openingOrLimitMinor ->
-                vm.createAccountFromSmsReviewAndLink(
-                    pendingItemId = pendingId,
-                    asTarget = asTarget,
-                    name = name,
-                    kind = kind,
-                    last4Digits = last4,
-                    openingOrLimitMinor = openingOrLimitMinor,
-                    currencyCode = s.currencyCode,
-                ) { createdName ->
-                    showUndoSnackbar("Created & linked $createdName")
-                }
-            },
-            onCreateInvestmentFromSms = { pendingId, name, assetClass, emoji, existingPrincipalMinor ->
-                vm.createInvestmentFromSmsReviewAndLink(
-                    pendingItemId = pendingId,
-                    name = name,
-                    assetClass = assetClass,
-                    emoji = emoji,
-                    existingPrincipalMinor = existingPrincipalMinor,
-                    currencyCode = s.currencyCode,
-                ) { createdName ->
-                    showUndoSnackbar("Created & linked $createdName")
-                }
-            },
-            onCreatePersonFromSms = { pendingId, name ->
-                vm.createPersonFromSmsReviewAndLink(pendingId, name) { created ->
-                    showUndoSnackbar("Added & linked $created")
-                }
-            },
-            onConfirmItem = { item ->
-                if (pendingSmsItems.size <= 1) {
-                    showSmsReviewSheet = false
-                }
-                vm.confirmPendingSmsItem(item) { savedId ->
-                    if (savedId != null) {
-                        showUndoSnackbar("Confirmed ${item.suggestedTitle}") {
-                            vm.undoConfirmedSmsEntry(savedId, item.id)
-                        }
-                    }
-                }
-            },
-            onConfirmAllReady = { readyList ->
-                if (readyList.size >= pendingSmsItems.size) {
-                    showSmsReviewSheet = false
-                }
-                vm.confirmBatchPendingSmsItems(readyList) { result ->
-                    if (result != null && result.confirmedPendingIds.isNotEmpty()) {
-                        val n = result.confirmedPendingIds.size
-                        showUndoSnackbar("Confirmed $n SMS ${if (n == 1) "entry" else "entries"}") {
-                            vm.undoImportBatch(result.batchId, restorePendingSmsIds = result.confirmedPendingIds)
-                        }
-                    }
-                }
-            },
-            onEditInQuickLog = { item ->
-                showSmsReviewSheet = false
-                pendingSmsBeingEdited = item
-                val needsFx = item.requiresManualCurrencyConversion(s.currencyCode)
-                val prefillAmount = if (needsFx) 0L else item.amountMinor
-                val isIncomeRefund = item.detectedType == EntryType.INCOME &&
-                    (item.isCreditCardHint || item.suggestedStreamId == null)
-                editingEntry = EntryWithItems(
-                    entry = LedgerEntry(
-                        id = 0L,
-                        type = item.detectedType,
-                        amountMinor = prefillAmount,
-                        currencyCode = s.currencyCode,
-                        baseAmountMinor = prefillAmount,
-                        title = item.suggestedTitle,
-                        merchantOrPerson = if (item.detectedType == EntryType.EXPENSE) {
-                            com.lokesh.tally.util.TitleTagParser.extract(item.suggestedTitle).place
-                        } else "",
-                        referenceId = item.referenceId,
-                        rawSms = com.lokesh.tally.util.IndianSmsEngine.formatStoredRawSms(item.sender, item.rawBody),
-                        epochDay = item.epochDay,
-                        accountId = item.matchedAccountId,
-                        targetAccountId = item.matchedTargetAccountId,
-                        categoryId = if (item.detectedType == EntryType.EXPENSE || isIncomeRefund) item.suggestedCategoryId else null,
-                        incomeStreamId = if (item.detectedType == EntryType.INCOME && !isIncomeRefund) item.suggestedStreamId else null,
-                        investmentId = item.suggestedInvestmentId,
-                        personId = item.suggestedPersonId,
-                        emiLoanId = item.suggestedEmiLoanId,
-                        timelineId = item.suggestedTimelineId,
-                    )
-                )
-            },
-            onDismissItem = { item ->
-                if (pendingSmsItems.size <= 1) {
-                    showSmsReviewSheet = false
-                }
-                vm.dismissPendingSmsItem(item.id)
-                showUndoSnackbar("Ignored ${item.suggestedTitle.ifBlank { "SMS" }}") {
-                    vm.restoreDismissedPendingSmsItem(item.id)
-                }
-            },
-            onMuteSender = { sender ->
-                vm.muteSmsSenderAndDismissPending(sender)
-                showUndoSnackbar("Muted sender ${com.lokesh.tally.util.IndianSmsEngine.extractSenderCore(sender)}")
-            },
-            onShowHint = { hint -> showUndoSnackbar(hint) },
-            onDismissSheet = { showSmsReviewSheet = false },
-        )
     }
 
     if (showTripsManager) {
@@ -1190,50 +1459,6 @@ private fun TallyRootApp(
                     showUndoSnackbar(err)
                 }
             },
-            onDismiss = { vm.dismissStatementImport() },
-        )
-    }
-
-    statementImport.prepared?.let { prepared ->
-        StatementReviewSheet(
-            fileName = statementImport.fileName,
-            prepared = prepared,
-            isLoading = statementImport.isLoading,
-            accounts = accounts,
-            categories = categories,
-            streams = streams,
-            investments = investments,
-            emiLoans = emiLoans,
-            people = people,
-            timelines = timelines,
-            existingEntries = entries,
-            onChangeScope = { overrideAccId, fromDay, toDay ->
-                vm.reprepareStatement(overrideAccId, fromDay, toDay)
-            },
-            onCreateAccount = { stmt, name, openingOrLimit ->
-                vm.createAccountForStatement(stmt, name, openingOrLimit) { createdName ->
-                    showUndoSnackbar("Created & linked $createdName")
-                }
-            },
-            onCreateInvestment = { name, assetClass, emoji, principal, onCreated ->
-                vm.createInvestmentForStatement(name, assetClass, emoji, principal, onCreated)
-            },
-            onCreatePerson = { name, onCreated ->
-                vm.createPersonForStatement(name, onCreated)
-            },
-            onCommit = { statementAccountId, selectedRows, statementLabel ->
-                vm.commitPreparedStatement(statementAccountId, selectedRows, statementLabel) { result, _ ->
-                    if (result != null) {
-                        val n = selectedRows.size
-                        showUndoSnackbar("Imported $n statement ${if (n == 1) "entry" else "entries"}") {
-                            vm.undoImportBatch(result.batchId, restorePendingSmsIds = result.confirmedPendingIds)
-                        }
-                    } else {
-                        showUndoSnackbar("Nothing imported")
-                    }
-                }
-            },
-            onShowHint = { hint -> showUndoSnackbar(hint) },
             onDismiss = { vm.dismissStatementImport() },
         )
     }

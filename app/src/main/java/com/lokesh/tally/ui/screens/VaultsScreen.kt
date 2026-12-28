@@ -262,6 +262,15 @@ fun VaultsScreen(
                         }
                     }
 
+                    if (metrics.freeUnallocatedCashMinor < 0L && metrics.totalReservedFundsMinor > 0L) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Reserved funds exceed free cash by ${fmtMoney(-metrics.freeUnallocatedCashMinor)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Palette.danger,
+                        )
+                    }
+
                     if (showOverviewDetails) {
                         Spacer(Modifier.height(12.dp))
                         HorizontalDivider(color = t.divider)
@@ -422,7 +431,7 @@ fun VaultsScreen(
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            acc.name + (acc.last4Digits.takeIf { it.isNotBlank() }?.let { " •• $it" } ?: ""),
+                            acc.name + (acc.last4Digits.takeIf { it.isNotBlank() && !acc.name.contains(it) }?.let { " •• $it" } ?: ""),
                             style = MaterialTheme.typography.titleMedium,
                             color = t.text
                         )
@@ -929,7 +938,7 @@ private fun CreditCardVaultCard(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "${card.name}${card.last4Digits.takeIf { it.isNotBlank() }?.let { " •• $it" } ?: ""}",
+                "${card.name}${card.last4Digits.takeIf { it.isNotBlank() && !card.name.contains(it) }?.let { " •• $it" } ?: ""}",
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                 color = t.text,
                 modifier = Modifier.weight(1f)
