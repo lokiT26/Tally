@@ -280,8 +280,6 @@ private fun TallyRootApp(
     var pendingSmsBeingEdited by remember { mutableStateOf<PendingSmsItem?>(null) }
     var prefillType by remember { mutableStateOf<String?>(null) }
 
-    var showSpendCapEditor by remember { mutableStateOf(false) }
-    var showPulseCardEditor by remember { mutableStateOf(false) }
     var showSmsReviewSheet by remember { mutableStateOf(false) }
     var showTripsManager by remember { mutableStateOf(false) }
     var activeTripDetailId by remember { mutableStateOf<Long?>(null) }
@@ -436,8 +434,6 @@ private fun TallyRootApp(
                     },
                     onOpenSearch = { overlay = TallyOverlay.Search },
                     onOpenSettings = { overlay = TallyOverlay.Settings },
-                    onEditSpendCap = { showSpendCapEditor = true },
-                    onCustomizeHeroCard = { showPulseCardEditor = true },
                     onPayUpcoming = { up ->
                         if (s.haptics) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         when {
@@ -597,6 +593,11 @@ private fun TallyRootApp(
                     .weight(1f)
                     .height(66.dp)
                     .glass(RoundedCornerShape(33.dp), t.glass, t.glassBorder, t.dark)
+                    .clip(RoundedCornerShape(33.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) {}
                     .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceEvenly
@@ -926,7 +927,7 @@ private fun TallyRootApp(
         statementImport.showPasswordDialog || statementImport.prepared != null || statementImport.isLoading ||
         showTripsManager || activeTripDetailId != null || showTripEditor ||
         confirmEndTrip != null || pendingSplit != null ||
-        showSpendCapEditor || showPulseCardEditor || showResetSampleConfirm ||
+        showResetSampleConfirm ||
         previewReceiptPath != null
     val activeSnackbarData = snackbar.currentSnackbarData
     if (activeSnackbarData != null) {
@@ -1289,43 +1290,6 @@ private fun TallyRootApp(
             dismissButton = {
                 TextButton(onClick = { showResetSampleConfirm = false }) { Text("Cancel") }
             }
-        )
-    }
-
-    if (showSpendCapEditor) {
-        SpendCapEditorDialog(
-            useCap = s.useMonthlySpendCap,
-            capMinor = s.monthlySpendCapMinor,
-            onSave = { use, minor ->
-                scope.launch { vm.repo.settings.setMonthlyCap(use, minor) }
-                showSpendCapEditor = false
-            },
-            onDismiss = { showSpendCapEditor = false }
-        )
-    }
-
-    if (showPulseCardEditor) {
-        PulseCardCustomizationDialog(
-            settings = s,
-            currentHourlyWorthMinor = metrics.hourlyWorthMinor,
-            onSave = { auto, hoursPerMonth, customMinor, showTodaySpend, showHourly, showTodayHrs, showPace, showUnalloc, showSavings, showZeroDays ->
-                scope.launch {
-                    vm.repo.settings.setPulseCardPreferences(
-                        hourlyAuto = auto,
-                        workHoursPerMonth = hoursPerMonth,
-                        customHourlyMinor = customMinor,
-                        showTodaySpend = showTodaySpend,
-                        showHourlyWorth = showHourly,
-                        showTodayHours = showTodayHrs,
-                        showDailyPace = showPace,
-                        showUnallocated = showUnalloc,
-                        showSavingsRate = showSavings,
-                        showZeroSpendDays = showZeroDays,
-                    )
-                }
-                showPulseCardEditor = false
-            },
-            onDismiss = { showPulseCardEditor = false }
         )
     }
 

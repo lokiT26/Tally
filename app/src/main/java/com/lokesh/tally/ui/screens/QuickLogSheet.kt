@@ -2642,7 +2642,7 @@ fun QuickLogSheet(
                 scope.launch {
                     when (kind) {
                         QuickCreateKind.CATEGORY -> {
-                            val newCatId = onCreateCategory(Category(name = name, emoji = emoji.ifBlank { "🏷️" }, colorIndex = 3))
+                            val newCatId = onCreateCategory(Category(name = name, emoji = emoji.ifBlank { "🏷️" }, colorIndex = 3, isEssential = false))
                             if (activeTopTab == TopTab.INCOME && incomeDraft.isRefund) {
                                 incomeDraft.refundCategoryId = newCatId
                                 incomeDraft.userPickedRefundCategory = true

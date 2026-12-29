@@ -1213,6 +1213,7 @@ class TallyRepository private constructor(val appContext: Context) {
         val dbFile = appContext.getDatabasePath(TallyDatabase.DB_NAME)
         val walFile = File(dbFile.path + "-wal")
         val dbBytes = (if (dbFile.exists()) dbFile.length() else 0L) + (if (walFile.exists()) walFile.length() else 0L)
+        val schemaVersion = db.openHelper.readableDatabase.version
 
         DatabaseHealthReport(
             verifiedOk = true,
@@ -1224,6 +1225,7 @@ class TallyRepository private constructor(val appContext: Context) {
             receiptPhotoCount = photoCount,
             receiptBytes = photoBytes,
             dbSizeBytes = dbBytes,
+            schemaVersion = schemaVersion,
         )
     }
 
@@ -2075,9 +2077,9 @@ class TallyRepository private constructor(val appContext: Context) {
                 .put("hourlyWorthWorkHoursPerMonth", s.hourlyWorthWorkHoursPerMonth)
                 .put("hourlyWorthCustomMinor", s.hourlyWorthCustomMinor)
                 .put("pulseShowTodaySpend", s.pulseShowTodaySpend)
+                .put("pulseShowBudgetBar", s.pulseShowBudgetBar)
                 .put("pulseShowHourlyWorth", s.pulseShowHourlyWorth)
                 .put("pulseShowTodayHours", s.pulseShowTodayHours)
-                .put("pulseShowDailyPace", s.pulseShowDailyPace)
                 .put("pulseShowUnallocated", s.pulseShowUnallocated)
                 .put("pulseShowSavingsRate", s.pulseShowSavingsRate)
                 .put("pulseShowZeroSpendDays", s.pulseShowZeroSpendDays)
@@ -2779,9 +2781,9 @@ class TallyRepository private constructor(val appContext: Context) {
                 hourlyWorthWorkHoursPerMonth = sObj.optInt("hourlyWorthWorkHoursPerMonth", defaults.hourlyWorthWorkHoursPerMonth),
                 hourlyWorthCustomMinor = sObj.optLong("hourlyWorthCustomMinor", defaults.hourlyWorthCustomMinor),
                 pulseShowTodaySpend = sObj.optBoolean("pulseShowTodaySpend", defaults.pulseShowTodaySpend),
+                pulseShowBudgetBar = sObj.optBoolean("pulseShowBudgetBar", defaults.pulseShowBudgetBar),
                 pulseShowHourlyWorth = sObj.optBoolean("pulseShowHourlyWorth", defaults.pulseShowHourlyWorth),
                 pulseShowTodayHours = sObj.optBoolean("pulseShowTodayHours", defaults.pulseShowTodayHours),
-                pulseShowDailyPace = sObj.optBoolean("pulseShowDailyPace", defaults.pulseShowDailyPace),
                 pulseShowUnallocated = sObj.optBoolean("pulseShowUnallocated", defaults.pulseShowUnallocated),
                 pulseShowSavingsRate = sObj.optBoolean("pulseShowSavingsRate", defaults.pulseShowSavingsRate),
                 pulseShowZeroSpendDays = sObj.optBoolean("pulseShowZeroSpendDays", defaults.pulseShowZeroSpendDays),

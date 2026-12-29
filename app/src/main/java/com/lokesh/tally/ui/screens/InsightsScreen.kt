@@ -42,6 +42,7 @@ import com.lokesh.tally.ui.components.MoneyText
 import com.lokesh.tally.ui.components.fmtMoney
 import com.lokesh.tally.ui.components.tallyMainTabPadding
 import com.lokesh.tally.ui.theme.Palette
+import com.lokesh.tally.ui.theme.TallyColors
 import com.lokesh.tally.ui.theme.tally
 import com.lokesh.tally.util.Dates
 import java.time.DayOfWeek
@@ -67,6 +68,7 @@ fun InsightsScreen(
     var editingStream by remember { mutableStateOf<IncomeStream?>(null) }
     var creatingNewStream by remember { mutableStateOf(false) }
     var inspectedCashflowMonth by remember(selectedMonth) { mutableStateOf<YearMonth?>(null) }
+    var showSavingsBreakdown by remember { mutableStateOf(false) }
     var selectedHeatmapDay by remember { mutableStateOf<Pair<LocalDate, Long>?>(null) }
 
     val listState = rememberLazyListState()
@@ -232,11 +234,13 @@ fun InsightsScreen(
         )
     }
 
-    // 18-Week Mindful Spend Heatmap (net of Refunds; 90th-percentile scale so 1-off giant bills don't flatten normal days!)
+    // 18-Week Mindful Spend Heatmap (net of Refunds; 90th-percentile scale scoped to the displayed 18-week window)
     val heatmapWeeks = remember(rawEntries, accountsById) {
         val today = LocalDate.now()
         val endSunday = today.plusDays((DayOfWeek.SUNDAY.value - today.dayOfWeek.value).toLong())
         val startMonday = endSunday.minusWeeks(17).minusDays(6)
+        val startEpoch = startMonday.toEpochDay()
+        val todayEpoch = today.toEpochDay()
         val spendByDay = HashMap<Long, Long>()
         for (e in rawEntries) {
             if (e.type == EntryType.EXPENSE) {
@@ -245,12 +249,15 @@ fun InsightsScreen(
                 spendByDay[e.epochDay] = (spendByDay[e.epochDay] ?: 0L) - e.baseAmountMinor
             }
         }
-        val nonZero = spendByDay.values.filter { it > 0L }.sorted()
-        val refDaily = if (nonZero.isEmpty()) {
+        val windowNonZero = spendByDay
+            .filter { (ep, amt) -> ep in startEpoch..todayEpoch && amt > 0L }
+            .values
+            .sorted()
+        val refDaily = if (windowNonZero.isEmpty()) {
             1L
         } else {
-            val p90Idx = ((nonZero.size - 1) * 0.90).toInt().coerceIn(0, nonZero.lastIndex)
-            nonZero[p90Idx].coerceAtLeast(1L)
+            val p90Idx = ((windowNonZero.size - 1) * 0.90).toInt().coerceIn(0, windowNonZero.lastIndex)
+            windowNonZero[p90Idx].coerceAtLeast(1L)
         }
         List(18) { w ->
             List(7) { d ->
@@ -307,7 +314,7 @@ fun InsightsScreen(
         // 2x2 Pastel Summary Tiles (Exact Sibling to Tidy & Mockup #4!)
         item(key = "summary_tiles") {
             val (savingsHeadline, savingsSubtitle) = if (monthIncome > 0L) {
-                "$savingsAndInvestRate%" to "Savings & Invest rate"
+                "$savingsAndInvestRate%" to "Income saved & invested"
             } else {
                 "—" to "No income this month"
             }
@@ -337,6 +344,7 @@ fun InsightsScreen(
                         headline = savingsHeadline,
                         subtitle = savingsSubtitle,
                         pastelIndex = 3, // Mint
+                        onClick = { showSavingsBreakdown = true },
                         modifier = Modifier.weight(1f)
                     )
                     val streamSubtitle = when (activeStreamCount) {
@@ -626,27 +634,46 @@ fun InsightsScreen(
                     .background(t.card)
                     .padding(18.dp)
             ) {
+                val (futureColor, heatmapLevels) = remember(t) { heatmapColors(t) }
                 Text("18-Week Mindful Spend Heatmap", style = MaterialTheme.typography.titleLarge, color = t.text)
-                Text("Calm mint squares mark zero-spend & mindful low-spend days", style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+                Text(
+                    if (t.dark) "Brighter squares mark higher-spend days · tap any day"
+                    else "Darker squares mark higher-spend days · tap any day",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = t.textMuted
+                )
                 Spacer(Modifier.height(10.dp))
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    LegendDot("Zero", t.accentStrong.copy(alpha = if (t.dark) 0.42f else 0.35f))
-                    LegendDot("Low", t.accentStrong.copy(alpha = 0.72f))
-                    LegendDot("Med", Palette.warning.copy(alpha = 0.65f))
-                    LegendDot("High", Palette.expense.copy(alpha = 0.75f))
+                    Box(
+                        Modifier
+                            .size(10.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(heatmapLevels[0])
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("Zero", style = MaterialTheme.typography.labelSmall, color = t.textMuted)
+                    Spacer(Modifier.width(14.dp))
+                    Text("Less", style = MaterialTheme.typography.labelSmall, color = t.textMuted)
+                    Spacer(Modifier.width(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                        for (lvl in 1..5) {
+                            Box(
+                                Modifier
+                                    .size(10.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(heatmapLevels[lvl])
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text("More", style = MaterialTheme.typography.labelSmall, color = t.textMuted)
                 }
                 Spacer(Modifier.height(12.dp))
                 val weeks = heatmapWeeks.size.coerceAtLeast(1)
                 val days = 7
                 val gapDp = 3.dp
-                val futureColor = t.cardAlt.copy(alpha = 0.35f)
-                val zeroColor = t.accentStrong.copy(alpha = if (t.dark) 0.42f else 0.35f)
-                val lowColor = t.accentStrong.copy(alpha = 0.72f)
-                val medColor = Palette.warning.copy(alpha = 0.65f)
-                val highColor = Palette.expense.copy(alpha = 0.75f)
                 val selectedBorderColor = t.text
 
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -686,12 +713,10 @@ fun InsightsScreen(
                                 val (date, spend, intensity) = weekCol[d]
                                 val y = d * stepPx
                                 val isFuture = date.isAfter(today)
-                                val cellColor = when {
-                                    isFuture -> futureColor
-                                    spend == 0L -> zeroColor
-                                    intensity < 0.35f -> lowColor
-                                    intensity < 0.7f -> medColor
-                                    else -> highColor
+                                val cellColor = if (isFuture) {
+                                    futureColor
+                                } else {
+                                    heatmapLevels[heatmapLevelIndex(spend, intensity)]
                                 }
                                 drawRoundRect(
                                     color = cellColor,
@@ -746,6 +771,94 @@ fun InsightsScreen(
         }
     }
 
+    if (showSavingsBreakdown) {
+        val keptMinor = (monthIncome - monthRoutineOutflow).coerceAtLeast(0L)
+        val remainingCashFunds = (keptMinor - monthInvested).coerceAtLeast(0L)
+        AlertDialog(
+            onDismissRequest = { showSavingsBreakdown = false },
+            containerColor = t.card,
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Income Saved & Invested", color = t.text)
+                    Text(
+                        Dates.formatMonthYear(selectedMonth),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = t.textMuted
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(t.accentSoft)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Savings & invest rate",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = t.text
+                        )
+                        Text(
+                            if (monthIncome > 0L) "$savingsAndInvestRate%" else "—",
+                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.ExtraBold),
+                            color = t.accentStrong
+                        )
+                    }
+                    BreakdownRow("Earned income", fmtMoney(monthIncome), t.text)
+                    BreakdownRow("Routine expenses", "−${fmtMoney(monthRoutineExpense)}", t.textMuted)
+                    if (monthLoanEmi > 0L) {
+                        BreakdownRow("Loan EMIs", "−${fmtMoney(monthLoanEmi)}", t.textMuted)
+                    }
+                    HorizontalDivider(color = t.divider)
+                    BreakdownRow(
+                        label = "Kept (saved & invested)",
+                        value = fmtMoney(keptMinor),
+                        valueColor = t.accentStrong,
+                        bold = true,
+                    )
+                    if (monthIncome > 0L && monthInvested > 0L) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(t.cardAlt)
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            BreakdownRow("Invested (net)", fmtMoney(monthInvested), t.text)
+                            BreakdownRow("Remaining in cash / funds", fmtMoney(remainingCashFunds), t.textMuted)
+                        }
+                    }
+                    if (monthGoalFundedExpense > 0L) {
+                        Text(
+                            "Goal-funded spends (${fmtMoney(monthGoalFundedExpense)}) are excluded since they draw from saved Purpose Funds.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = t.textMuted
+                        )
+                    }
+                    Text(
+                        if (monthIncome > 0L) {
+                            "Rate = (Earned income − Routine spend − EMIs) ÷ Earned income"
+                        } else {
+                            "No earned income logged in ${Dates.formatShortMonth(selectedMonth)} yet."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = t.textFaint
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSavingsBreakdown = false }) { Text("Got it") }
+            }
+        )
+    }
+
     if (creatingNewStream || editingStream != null) {
         IncomeStreamDialog(
             initial = editingStream,
@@ -772,12 +885,106 @@ fun InsightsScreen(
 
 private data class QuadMonth(val ym: YearMonth, val inc: Long, val exp: Long, val inv: Long)
 
+internal fun heatmapLevelIndex(spendMinor: Long, intensity: Float): Int {
+    if (spendMinor <= 0L) return 0
+    return when {
+        intensity <= 0.20f -> 1
+        intensity <= 0.40f -> 2
+        intensity <= 0.65f -> 3
+        intensity <= 0.88f -> 4
+        else -> 5
+    }
+}
+
+private fun heatmapColors(t: TallyColors): Pair<Color, List<Color>> {
+    val isGraphite = t.accent.name.equals("Graphite", ignoreCase = true)
+    return if (!t.dark) {
+        val future = lerp(t.card, t.cardAlt, 0.45f)
+        val zero = Color(0xFFEBE8E2)
+        val levels = if (isGraphite) {
+            listOf(
+                zero,
+                Color(0xFFD5D5DF),
+                Color(0xFFB1B1C0),
+                Color(0xFF88889A),
+                Color(0xFF5C5C6D),
+                Color(0xFF2E2E39),
+            )
+        } else {
+            listOf(
+                zero,
+                lerp(t.card, t.accent.pastel, 0.72f),
+                lerp(t.accent.pastel, t.accent.strong, 0.26f),
+                lerp(t.accent.pastel, t.accent.strong, 0.58f),
+                t.accent.strong,
+                lerp(t.accent.strong, Color.Black, 0.24f),
+            )
+        }
+        future to levels
+    } else {
+        val future = if (t.amoled) Color(0xFF15151A) else Color(0xFF212128)
+        val zero = if (t.amoled) Color(0xFF202028) else Color(0xFF2C2C35)
+        val darkBase = if (t.amoled) Color(0xFF16161C) else Color(0xFF22222A)
+        val levels = if (isGraphite) {
+            listOf(
+                zero,
+                if (t.amoled) Color(0xFF33333E) else Color(0xFF3D3D4A),
+                Color(0xFF5A5A6B),
+                Color(0xFF818196),
+                Color(0xFFAEAEBF),
+                Color(0xFFE2E2EC),
+            )
+        } else {
+            listOf(
+                zero,
+                lerp(darkBase, t.accent.strong, if (t.amoled) 0.24f else 0.28f),
+                lerp(darkBase, t.accent.strong, if (t.amoled) 0.46f else 0.50f),
+                lerp(darkBase, t.accent.strong, if (t.amoled) 0.74f else 0.76f),
+                lerp(t.accent.strong, t.accent.pastel, 0.30f),
+                lerp(t.accent.strong, t.accent.pastel, 0.72f),
+            )
+        }
+        future to levels
+    }
+}
+
+@Composable
+private fun BreakdownRow(
+    label: String,
+    value: String,
+    valueColor: Color,
+    bold: Boolean = false,
+) {
+    val t = tally
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label,
+            style = if (bold) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodySmall,
+            color = if (bold) t.text else t.textMuted
+        )
+        Text(
+            value,
+            style = if (bold) {
+                MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+            } else {
+                MaterialTheme.typography.labelLarge
+            },
+            color = valueColor
+        )
+    }
+}
+
 @Composable
 private fun SummaryPastelTile(
     emoji: String,
     headline: String,
     subtitle: String,
     pastelIndex: Int,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val t = tally
@@ -786,6 +993,7 @@ private fun SummaryPastelTile(
         modifier
             .clip(RoundedCornerShape(24.dp))
             .background(bg)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(16.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {

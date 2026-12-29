@@ -51,9 +51,9 @@ data class AppSettings(
     val hourlyWorthWorkHoursPerMonth: Int = 160,
     val hourlyWorthCustomMinor: Long = 500_00L,
     val pulseShowTodaySpend: Boolean = true,
+    val pulseShowBudgetBar: Boolean = true,
     val pulseShowHourlyWorth: Boolean = false,
     val pulseShowTodayHours: Boolean = false,
-    val pulseShowDailyPace: Boolean = false,
     val pulseShowUnallocated: Boolean = false,
     val pulseShowSavingsRate: Boolean = false,
     val pulseShowZeroSpendDays: Boolean = false,
@@ -70,9 +70,9 @@ data class AppSettings(
     val pulseEnabledInsightCount: Int
         get() = listOf(
             pulseShowTodaySpend,
+            useMonthlySpendCap && pulseShowBudgetBar,
             pulseShowHourlyWorth,
             pulseShowTodayHours,
-            pulseShowDailyPace,
             pulseShowUnallocated,
             pulseShowSavingsRate,
             pulseShowZeroSpendDays,
@@ -119,9 +119,9 @@ class SettingsStore(private val context: Context) {
         val hourlyWorthWorkHoursPerMonth = intPreferencesKey("hourly_worth_work_hours_per_month")
         val hourlyWorthCustomMinor = longPreferencesKey("hourly_worth_custom_minor")
         val pulseShowTodaySpend = booleanPreferencesKey("pulse_show_today_spend")
+        val pulseShowBudgetBar = booleanPreferencesKey("pulse_show_budget_bar")
         val pulseShowHourlyWorth = booleanPreferencesKey("pulse_show_hourly_worth")
         val pulseShowTodayHours = booleanPreferencesKey("pulse_show_today_hours")
-        val pulseShowDailyPace = booleanPreferencesKey("pulse_show_daily_pace")
         val pulseShowUnallocated = booleanPreferencesKey("pulse_show_unallocated")
         val pulseShowSavingsRate = booleanPreferencesKey("pulse_show_savings_rate")
         val pulseShowZeroSpendDays = booleanPreferencesKey("pulse_show_zero_spend_days")
@@ -160,9 +160,9 @@ class SettingsStore(private val context: Context) {
             hourlyWorthWorkHoursPerMonth = (p[K.hourlyWorthWorkHoursPerMonth] ?: 160).coerceIn(1, 744),
             hourlyWorthCustomMinor = (p[K.hourlyWorthCustomMinor] ?: 500_00L).coerceAtLeast(0L),
             pulseShowTodaySpend = p[K.pulseShowTodaySpend] ?: true,
+            pulseShowBudgetBar = p[K.pulseShowBudgetBar] ?: true,
             pulseShowHourlyWorth = p[K.pulseShowHourlyWorth] ?: false,
             pulseShowTodayHours = p[K.pulseShowTodayHours] ?: false,
-            pulseShowDailyPace = p[K.pulseShowDailyPace] ?: false,
             pulseShowUnallocated = p[K.pulseShowUnallocated] ?: false,
             pulseShowSavingsRate = p[K.pulseShowSavingsRate] ?: false,
             pulseShowZeroSpendDays = p[K.pulseShowZeroSpendDays] ?: false,
@@ -232,12 +232,34 @@ class SettingsStore(private val context: Context) {
     suspend fun setHasSampleData(v: Boolean) = context.tallyDataStore.edit { it[K.hasSampleData] = v }
 
     suspend fun resetOnboardingForFreshStart() = context.tallyDataStore.edit {
+        // Keep only visual/device preferences: themeMode, amoled, accentIndex, haptics.
+        it[K.userName] = ""
         it[K.onboardingCompleted] = false
         it[K.hasSampleData] = false
+        it[K.privacyBlur] = false
+        it[K.blurOnStartup] = false
+        it[K.appLockMode] = AppLockMode.NONE
+        it[K.pinHash] = ""
+        it[K.currencyCode] = "INR"
+        it[K.currencySymbol] = "₹"
+        it[K.minorDigits] = 2
+        it[K.groupingStyle] = GroupingStyle.INDIAN.name
+        it[K.symbolPrefix] = true
+        it[K.monthlySpendCapMinor] = 30_000_00L
         it[K.useMonthlySpendCap] = false
+        it[K.pulseShowBudgetBar] = true
         it[K.defaultAccountId] = -1L
         it[K.lastExpenseAccountId] = -1L
         it[K.lastIncomeAccountId] = -1L
+        it[K.hourlyWorthAuto] = true
+        it[K.hourlyWorthWorkHoursPerMonth] = 160
+        it[K.hourlyWorthCustomMinor] = 500_00L
+        it[K.pulseShowTodaySpend] = true
+        it[K.pulseShowHourlyWorth] = false
+        it[K.pulseShowTodayHours] = false
+        it[K.pulseShowUnallocated] = false
+        it[K.pulseShowSavingsRate] = false
+        it[K.pulseShowZeroSpendDays] = false
         it[K.smsTrackingEnabled] = false
         it[K.smsEnabledAnchorMillis] = 0L
         it[K.smsLastScannedMillis] = 0L
@@ -328,9 +350,9 @@ class SettingsStore(private val context: Context) {
         workHoursPerMonth: Int,
         customHourlyMinor: Long,
         showTodaySpend: Boolean,
+        showBudgetBar: Boolean,
         showHourlyWorth: Boolean,
         showTodayHours: Boolean,
-        showDailyPace: Boolean,
         showUnallocated: Boolean,
         showSavingsRate: Boolean,
         showZeroSpendDays: Boolean,
@@ -339,9 +361,9 @@ class SettingsStore(private val context: Context) {
         it[K.hourlyWorthWorkHoursPerMonth] = workHoursPerMonth.coerceIn(1, 744)
         it[K.hourlyWorthCustomMinor] = customHourlyMinor.coerceAtLeast(0L)
         it[K.pulseShowTodaySpend] = showTodaySpend
+        it[K.pulseShowBudgetBar] = showBudgetBar
         it[K.pulseShowHourlyWorth] = showHourlyWorth
         it[K.pulseShowTodayHours] = showTodayHours
-        it[K.pulseShowDailyPace] = showDailyPace
         it[K.pulseShowUnallocated] = showUnallocated
         it[K.pulseShowSavingsRate] = showSavingsRate
         it[K.pulseShowZeroSpendDays] = showZeroSpendDays
@@ -364,9 +386,9 @@ class SettingsStore(private val context: Context) {
         hourlyWorthWorkHoursPerMonth: Int,
         hourlyWorthCustomMinor: Long,
         pulseShowTodaySpend: Boolean,
+        pulseShowBudgetBar: Boolean,
         pulseShowHourlyWorth: Boolean,
         pulseShowTodayHours: Boolean,
-        pulseShowDailyPace: Boolean,
         pulseShowUnallocated: Boolean,
         pulseShowSavingsRate: Boolean,
         pulseShowZeroSpendDays: Boolean,
@@ -398,9 +420,9 @@ class SettingsStore(private val context: Context) {
         it[K.hourlyWorthWorkHoursPerMonth] = hourlyWorthWorkHoursPerMonth.coerceIn(1, 744)
         it[K.hourlyWorthCustomMinor] = hourlyWorthCustomMinor.coerceAtLeast(0L)
         it[K.pulseShowTodaySpend] = pulseShowTodaySpend
+        it[K.pulseShowBudgetBar] = pulseShowBudgetBar
         it[K.pulseShowHourlyWorth] = pulseShowHourlyWorth
         it[K.pulseShowTodayHours] = pulseShowTodayHours
-        it[K.pulseShowDailyPace] = pulseShowDailyPace
         it[K.pulseShowUnallocated] = pulseShowUnallocated
         it[K.pulseShowSavingsRate] = pulseShowSavingsRate
         it[K.pulseShowZeroSpendDays] = pulseShowZeroSpendDays

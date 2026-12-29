@@ -581,5 +581,6 @@ data class DatabaseHealthReport(
     val receiptPhotoCount: Int,
     val receiptBytes: Long,
     val dbSizeBytes: Long,
+    val schemaVersion: Int = 1,
     val checkedAtMillis: Long = System.currentTimeMillis(),
 )

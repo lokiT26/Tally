@@ -87,7 +87,6 @@ fun OnboardingScreen(
 
     val hasManualBankInput = bankName.isNotBlank() || bankLast4.isNotBlank() || bankBalanceInput.isNotBlank()
     val showManualFields = !enableSmsAssistant || manualZoneExpandedWhenSmsOn || hasManualBankInput || useMonthlyCap
-    val hasStartedRealSetup = enableSmsAssistant || userName.isNotBlank() || hasManualBankInput || useMonthlyCap
 
     AmbientBackground {
         Column(
@@ -155,47 +154,43 @@ fun OnboardingScreen(
                 }
             }
 
-            // Decision Step 1: Compact Sample Data Strip (Auto-hides once user starts real SMS or manual setup)
-            AnimatedVisibility(visible = !hasStartedRealSetup) {
-                Column {
-                    Spacer(Modifier.height(16.dp))
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(t.accentSoft)
-                            .border(1.dp, t.accentStrong.copy(alpha = 0.24f), RoundedCornerShape(20.dp))
-                            .clickable { onExploreSample(userName, enableSmsAssistant) }
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = t.accentStrong,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "Just exploring? Try Sample Data",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = t.text
-                            )
-                            Text(
-                                "Preview demo entries & insights first — 1 tap clears everything back to Setup.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = t.textMuted
-                            )
-                        }
-                        Icon(
-                            Icons.Rounded.ChevronRight,
-                            contentDescription = null,
-                            tint = t.accentStrong,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
+            // Decision Step 1: Compact Sample Data Strip (Always accessible)
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(t.accentSoft)
+                    .border(1.dp, t.accentStrong.copy(alpha = 0.24f), RoundedCornerShape(20.dp))
+                    .clickable { onExploreSample(userName, enableSmsAssistant) }
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = t.accentStrong,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Just exploring? Try Sample Data",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = t.text
+                    )
+                    Text(
+                        "Preview demo entries & insights first — 1 tap clears everything back to Setup.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = t.textMuted
+                    )
                 }
+                Icon(
+                    Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = t.accentStrong,
+                    modifier = Modifier.size(20.dp)
+                )
             }
 
             Spacer(Modifier.height(16.dp))
@@ -455,7 +450,7 @@ fun OnboardingScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text(
-                                            "Enable monthly budget bar on Home",
+                                            "Enable Monthly Spending Budget",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = t.textMuted,
                                             modifier = Modifier.weight(1f)

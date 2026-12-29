@@ -84,6 +84,8 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
 
+private enum class SettingsSubScreen { MAIN, OPTIONAL, HOME_CARD }
+
 @Composable
 fun SettingsScreen(
     vm: TallyViewModel,
@@ -115,11 +117,11 @@ fun SettingsScreen(
     // Hoisted outside AnimatedContent so returning from Optional & Advanced preserves exact scroll position!
     val mainSettingsListState = rememberLazyListState()
     val optionalSettingsListState = rememberLazyListState()
+    val homeCardListState = rememberLazyListState()
 
     var nameInput by remember(settings.userName) { mutableStateOf(settings.userName) }
     var showCurrencyDialog by remember { mutableStateOf(false) }
     var showSpendCapDialog by remember { mutableStateOf(false) }
-    var showPulseCardDialog by remember { mutableStateOf(false) }
     var showPrivacyDialog by remember { mutableStateOf(false) }
     var showPinSetupDialog by remember { mutableStateOf(false) }
 
@@ -141,7 +143,7 @@ fun SettingsScreen(
     var showResetAllConfirm by remember { mutableStateOf(false) }
     var showSmsPermissionGuide by remember { mutableStateOf(false) }
     var showMutedSendersDialog by remember { mutableStateOf(false) }
-    var showOptionalFeaturesScreen by remember { mutableStateOf(false) }
+    var subScreen by remember { mutableStateOf(SettingsSubScreen.MAIN) }
     var showExportPickerDialog by remember { mutableStateOf(false) }
     var showLedgerDetailsDialog by remember { mutableStateOf(false) }
     var ledgerLastCheckedNote by remember { mutableStateOf("Verified just now") }
@@ -164,8 +166,12 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
-    BackHandler(enabled = showOptionalFeaturesScreen) {
-        showOptionalFeaturesScreen = false
+    BackHandler(enabled = subScreen != SettingsSubScreen.MAIN) {
+        subScreen = when (subScreen) {
+            SettingsSubScreen.HOME_CARD -> SettingsSubScreen.OPTIONAL
+            SettingsSubScreen.OPTIONAL -> SettingsSubScreen.MAIN
+            SettingsSubScreen.MAIN -> SettingsSubScreen.MAIN
+        }
     }
 
     val smsPermLauncher = rememberLauncherForActivityResult(
@@ -246,9 +252,9 @@ fun SettingsScreen(
     }
 
     AnimatedContent(
-        targetState = showOptionalFeaturesScreen,
+        targetState = subScreen,
         transitionSpec = {
-            if (targetState) {
+            if (targetState.ordinal > initialState.ordinal) {
                 (slideInHorizontally(tween(220)) { it / 4 } + fadeIn(tween(180))) togetherWith
                     (slideOutHorizontally(tween(180)) { -it / 5 } + fadeOut(tween(140)))
             } else {
@@ -257,8 +263,258 @@ fun SettingsScreen(
             }
         },
         label = "settings_subscreen"
-    ) { isOptionalSubScreen ->
-        if (isOptionalSubScreen) {
+    ) { currentSubScreen ->
+        if (currentSubScreen == SettingsSubScreen.HOME_CARD) {
+            var workHoursStr by remember(settings.hourlyWorthWorkHoursPerMonth) {
+                mutableStateOf(settings.hourlyWorthWorkHoursPerMonth.toString())
+            }
+            var customHourlyStr by remember(spec.code) {
+                mutableStateOf(MoneyFormat.formatPlainInput(settings.hourlyWorthCustomMinor, spec))
+            }
+            LaunchedEffect(settings.hourlyWorthCustomMinor, spec.code) {
+                val parsed = MoneyFormat.parseInputToMinor(customHourlyStr, spec)
+                if (parsed != settings.hourlyWorthCustomMinor && customHourlyStr.isNotEmpty()) {
+                    customHourlyStr = MoneyFormat.formatPlainInput(settings.hourlyWorthCustomMinor, spec)
+                }
+            }
+
+            fun savePulsePrefs(
+                hourlyAuto: Boolean = settings.hourlyWorthAuto,
+                workHoursPerMonth: Int = settings.hourlyWorthWorkHoursPerMonth,
+                customHourlyMinor: Long = settings.hourlyWorthCustomMinor,
+                showTodaySpend: Boolean = settings.pulseShowTodaySpend,
+                showBudgetBar: Boolean = settings.pulseShowBudgetBar,
+                showHourlyWorth: Boolean = settings.pulseShowHourlyWorth,
+                showTodayHours: Boolean = settings.pulseShowTodayHours,
+                showUnallocated: Boolean = settings.pulseShowUnallocated,
+                showSavingsRate: Boolean = settings.pulseShowSavingsRate,
+                showZeroSpendDays: Boolean = settings.pulseShowZeroSpendDays,
+            ) {
+                scope.launch {
+                    vm.repo.settings.setPulseCardPreferences(
+                        hourlyAuto = hourlyAuto,
+                        workHoursPerMonth = workHoursPerMonth,
+                        customHourlyMinor = customHourlyMinor,
+                        showTodaySpend = showTodaySpend,
+                        showBudgetBar = showBudgetBar,
+                        showHourlyWorth = showHourlyWorth,
+                        showTodayHours = showTodayHours,
+                        showUnallocated = showUnallocated,
+                        showSavingsRate = showSavingsRate,
+                        showZeroSpendDays = showZeroSpendDays,
+                    )
+                }
+            }
+
+            LazyColumn(
+                state = homeCardListState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
+            ) {
+                item(key = "hc_topbar") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconBubble(Icons.AutoMirrored.Rounded.ArrowBack, onClick = { subScreen = SettingsSubScreen.OPTIONAL })
+                        Spacer(Modifier.width(14.dp))
+                        Column {
+                            Text("Home Card Insights", style = MaterialTheme.typography.headlineMedium, color = t.text)
+                            Text(
+                                "Choose what appears on your Home card",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = t.textMuted
+                            )
+                        }
+                    }
+                }
+
+                item(key = "hc_preview") {
+                    SectionHeader("Live Preview")
+                    PulseHeroCard(
+                        metrics = metrics,
+                        settings = settings,
+                        privacyBlur = false,
+                    )
+                }
+
+                item(key = "hc_elements") {
+                    SectionHeader("Card Elements")
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(t.card)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        CompactInsightToggleRow(
+                            emoji = "📅",
+                            title = "Today's spend badge",
+                            subtitle = "Today · ${spec.symbol.trim()}X pill next to monthly spend",
+                            checked = settings.pulseShowTodaySpend,
+                            onCheckedChange = { savePulsePrefs(showTodaySpend = it) }
+                        )
+                        if (settings.useMonthlySpendCap) {
+                            CompactInsightToggleRow(
+                                emoji = "📊",
+                                title = "Monthly budget bar",
+                                subtitle = "Progress bar against your monthly budget",
+                                checked = settings.pulseShowBudgetBar,
+                                onCheckedChange = { savePulsePrefs(showBudgetBar = it) }
+                            )
+                        }
+                        CompactInsightToggleRow(
+                            emoji = "💧",
+                            title = "Unallocated cash",
+                            subtitle = "Liquid cash free after goals & card bills",
+                            checked = settings.pulseShowUnallocated,
+                            onCheckedChange = { savePulsePrefs(showUnallocated = it) }
+                        )
+                        CompactInsightToggleRow(
+                            emoji = "🌱",
+                            title = "Savings rate",
+                            subtitle = "Monthly income saved & invested %",
+                            checked = settings.pulseShowSavingsRate,
+                            onCheckedChange = { savePulsePrefs(showSavingsRate = it) }
+                        )
+                        CompactInsightToggleRow(
+                            emoji = "✨",
+                            title = "Zero-spend days",
+                            subtitle = "Mindful ${spec.symbol.trim()}0 spend days this month",
+                            checked = settings.pulseShowZeroSpendDays,
+                            onCheckedChange = { savePulsePrefs(showZeroSpendDays = it) }
+                        )
+                        HorizontalDivider(color = t.divider, modifier = Modifier.padding(vertical = 4.dp))
+                        CompactInsightToggleRow(
+                            emoji = "⏱",
+                            title = "Hourly work worth",
+                            subtitle = "Estimated value of 1 hour of work",
+                            checked = settings.pulseShowHourlyWorth,
+                            onCheckedChange = { savePulsePrefs(showHourlyWorth = it) }
+                        )
+                        CompactInsightToggleRow(
+                            emoji = "⏳",
+                            title = "Today's spend in work hours",
+                            subtitle = "How many work hours today's spend equals",
+                            checked = settings.pulseShowTodayHours,
+                            onCheckedChange = { savePulsePrefs(showTodayHours = it) }
+                        )
+                    }
+
+                    AnimatedVisibility(visible = settings.pulseShowHourlyWorth || settings.pulseShowTodayHours) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp)
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(t.card)
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "Hourly Work Worth",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = t.text
+                                )
+                                if (metrics.hourlyWorthMinor > 0L) {
+                                    Text(
+                                        "~${fmtMoney(metrics.hourlyWorthMinor)} / work hr",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = t.accentStrong,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(t.accentSoft)
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(50))
+                                    .background(t.cardAlt)
+                                    .padding(4.dp)
+                            ) {
+                                listOf(true to "Auto", false to "Custom").forEach { (isAuto, label) ->
+                                    val active = settings.hourlyWorthAuto == isAuto
+                                    Box(
+                                        Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(50))
+                                            .background(if (active) t.card else Color.Transparent)
+                                            .clickable { savePulsePrefs(hourlyAuto = isAuto) }
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (active) t.text else t.textMuted
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (settings.hourlyWorthAuto) {
+                                OutlinedTextField(
+                                    value = workHoursStr,
+                                    onValueChange = { raw ->
+                                        val digits = raw.filter { ch -> ch.isDigit() }.take(3)
+                                        workHoursStr = digits
+                                        digits.toIntOrNull()?.takeIf { it in 1..744 }?.let { hrs ->
+                                            savePulsePrefs(hourlyAuto = true, workHoursPerMonth = hrs)
+                                        }
+                                    },
+                                    label = { Text("Work hours per month") },
+                                    placeholder = { Text("160") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    "Monthly income ÷ work hours (e.g. 8 hrs × 20 days = 160)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = t.textMuted
+                                )
+                            } else {
+                                OutlinedTextField(
+                                    value = customHourlyStr,
+                                    onValueChange = { raw ->
+                                        val cleaned = raw.filter { ch -> ch.isDigit() || ch == '.' }
+                                        customHourlyStr = cleaned
+                                        val parsed = MoneyFormat.parseInputToMinor(cleaned, spec)
+                                        if (parsed != null && parsed >= 0L) {
+                                            savePulsePrefs(hourlyAuto = false, customHourlyMinor = parsed)
+                                        }
+                                    },
+                                    label = { Text("Value of 1 work hour (${spec.symbol.trim()})") },
+                                    placeholder = { Text("500") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    "Fixed hourly rate used to measure spending in work hours",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = t.textMuted
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(20.dp))
+                }
+            }
+        } else if (currentSubScreen == SettingsSubScreen.OPTIONAL) {
             LazyColumn(
                 state = optionalSettingsListState,
                 modifier = Modifier
@@ -270,7 +526,7 @@ fun SettingsScreen(
             ) {
                 item(key = "opt_topbar") {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconBubble(Icons.AutoMirrored.Rounded.ArrowBack, onClick = { showOptionalFeaturesScreen = false })
+                        IconBubble(Icons.AutoMirrored.Rounded.ArrowBack, onClick = { subScreen = SettingsSubScreen.MAIN })
                         Spacer(Modifier.width(14.dp))
                         Column {
                             Text("Optional & Advanced", style = MaterialTheme.typography.headlineMedium, color = t.text)
@@ -308,7 +564,7 @@ fun SettingsScreen(
                             icon = Icons.Rounded.DashboardCustomize,
                             title = "Home Card Insights",
                             trailingValue = "${settings.pulseEnabledInsightCount} shown",
-                            onClick = { showPulseCardDialog = true }
+                            onClick = { subScreen = SettingsSubScreen.HOME_CARD }
                         )
                         SettingsCompactRow(
                             icon = Icons.Rounded.Luggage,
@@ -323,9 +579,9 @@ fun SettingsScreen(
                     }
                 }
 
-                // 2. AUTOMATION & REMINDERS (Compact SMS toggle + 1-line Recurring Reminders manager)
+                // 2. IMPORT, SMS & REMINDERS (Compact SMS toggle + PDF import + Recurring manager)
                 item(key = "opt_automation") {
-                    SectionHeader("Automation & Reminders")
+                    SectionHeader("Import, SMS & Reminders")
                     Column(
                         Modifier
                             .fillMaxWidth()
@@ -839,7 +1095,7 @@ fun SettingsScreen(
                             icon = Icons.Rounded.Extension,
                             title = "Optional & Advanced",
                             trailingValue = hubTrailing,
-                            onClick = { showOptionalFeaturesScreen = true }
+                            onClick = { subScreen = SettingsSubScreen.OPTIONAL }
                         )
                     }
                 }
@@ -1243,7 +1499,7 @@ fun SettingsScreen(
                             HorizontalDivider(color = t.divider)
                             LedgerDetailRow(
                                 label = "Storage Engine",
-                                value = "Room v7 · 100% Offline"
+                                value = "Room SQLite v${rep.schemaVersion} · 100% Offline"
                             )
                         }
                     }
@@ -1364,31 +1620,6 @@ fun SettingsScreen(
                 showSpendCapDialog = false
             },
             onDismiss = { showSpendCapDialog = false }
-        )
-    }
-
-    if (showPulseCardDialog) {
-        PulseCardCustomizationDialog(
-            settings = settings,
-            currentHourlyWorthMinor = metrics.hourlyWorthMinor,
-            onSave = { auto, hoursPerMonth, customMinor, showTodaySpend, showHourly, showTodayHrs, showPace, showUnalloc, showSavings, showZeroDays ->
-                scope.launch {
-                    vm.repo.settings.setPulseCardPreferences(
-                        hourlyAuto = auto,
-                        workHoursPerMonth = hoursPerMonth,
-                        customHourlyMinor = customMinor,
-                        showTodaySpend = showTodaySpend,
-                        showHourlyWorth = showHourly,
-                        showTodayHours = showTodayHrs,
-                        showDailyPace = showPace,
-                        showUnallocated = showUnalloc,
-                        showSavingsRate = showSavings,
-                        showZeroSpendDays = showZeroDays,
-                    )
-                }
-                showPulseCardDialog = false
-            },
-            onDismiss = { showPulseCardDialog = false }
         )
     }
 
@@ -1813,8 +2044,8 @@ fun SpendCapEditorDialog(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Show Monthly Budget Bar", style = MaterialTheme.typography.titleSmall, color = t.text)
-                        Text("Track this month's spending against a target on Home", style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+                        Text("Enable Monthly Budget", style = MaterialTheme.typography.titleSmall, color = t.text)
+                        Text("Set a monthly spending limit to track progress", style = MaterialTheme.typography.bodySmall, color = t.textMuted)
                     }
                     Switch(checked = enabled, onCheckedChange = { enabled = it })
                 }
@@ -2011,183 +2242,6 @@ private fun ReorderableEntityManagerDialog(
 }
 
 @Composable
-fun PulseCardCustomizationDialog(
-    settings: AppSettings,
-    currentHourlyWorthMinor: Long,
-    onSave: (
-        hourlyAuto: Boolean,
-        workHoursPerMonth: Int,
-        customHourlyMinor: Long,
-        showTodaySpend: Boolean,
-        showHourlyWorth: Boolean,
-        showTodayHours: Boolean,
-        showDailyPace: Boolean,
-        showUnallocated: Boolean,
-        showSavingsRate: Boolean,
-        showZeroSpendDays: Boolean,
-    ) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val t = tally
-    val spec = LocalCurrencySpec.current
-
-    var hourlyAuto by remember { mutableStateOf(settings.hourlyWorthAuto) }
-    var workHoursStr by remember { mutableStateOf(settings.hourlyWorthWorkHoursPerMonth.toString()) }
-    var customHourlyStr by remember {
-        mutableStateOf(MoneyFormat.formatPlainInput(settings.hourlyWorthCustomMinor, spec))
-    }
-
-    var showTodaySpend by remember { mutableStateOf(settings.pulseShowTodaySpend) }
-    var showHourlyWorth by remember { mutableStateOf(settings.pulseShowHourlyWorth) }
-    var showTodayHours by remember { mutableStateOf(settings.pulseShowTodayHours) }
-    var showDailyPace by remember { mutableStateOf(settings.pulseShowDailyPace) }
-    var showUnallocated by remember { mutableStateOf(settings.pulseShowUnallocated) }
-    var showSavingsRate by remember { mutableStateOf(settings.pulseShowSavingsRate) }
-    var showZeroSpendDays by remember { mutableStateOf(settings.pulseShowZeroSpendDays) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = t.card,
-        shape = RoundedCornerShape(28.dp),
-        title = { Text("Home Card Insights") },
-        text = {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(t.cardAlt)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        "⏱ Your Hourly Worth",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = t.text
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SelectChip("Auto from Income", hourlyAuto) { hourlyAuto = true }
-                        SelectChip("Custom Rate", !hourlyAuto) { hourlyAuto = false }
-                    }
-                    if (hourlyAuto) {
-                        OutlinedTextField(
-                            value = workHoursStr,
-                            onValueChange = { workHoursStr = it.filter { ch -> ch.isDigit() }.take(3) },
-                            label = { Text("Working hours / month (e.g. 160)") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text(
-                            if (settings.hourlyWorthAuto && currentHourlyWorthMinor > 0L) {
-                                "Current auto worth: ~${fmtMoney(currentHourlyWorthMinor)} / hr (from 30-day / monthly income)"
-                            } else {
-                                "Derived automatically from your monthly / 30-day income ÷ working hours"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = t.textMuted
-                        )
-                    } else {
-                        OutlinedTextField(
-                            value = customHourlyStr,
-                            onValueChange = { customHourlyStr = it.filter { ch -> ch.isDigit() || ch == '.' } },
-                            label = { Text("Your hour is worth (${spec.symbol.trim()})") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
-
-                Text(
-                    "Choose what appears on your Pulse card",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = t.textMuted
-                )
-
-                CompactInsightToggleRow(
-                    emoji = "📅",
-                    title = "Today's spend badge",
-                    subtitle = "Today · ${spec.symbol.trim()}X pill next to monthly spend",
-                    checked = showTodaySpend,
-                    onCheckedChange = { showTodaySpend = it }
-                )
-                CompactInsightToggleRow(
-                    emoji = "⏱",
-                    title = "Hourly worth vibe",
-                    subtitle = "Your hour ≈ ${spec.symbol.trim()}500 sub-line",
-                    checked = showHourlyWorth,
-                    onCheckedChange = { showHourlyWorth = it }
-                )
-                CompactInsightToggleRow(
-                    emoji = "⏳",
-                    title = "Today's spend in hours",
-                    subtitle = "Today ≈ 1.4 hrs time-cost of today's spend",
-                    checked = showTodayHours,
-                    onCheckedChange = { showTodayHours = it }
-                )
-                CompactInsightToggleRow(
-                    emoji = "🎯",
-                    title = "Daily budget pace",
-                    subtitle = "${spec.symbol.trim()}X/day left for rest of month",
-                    checked = showDailyPace,
-                    onCheckedChange = { showDailyPace = it }
-                )
-                CompactInsightToggleRow(
-                    emoji = "💧",
-                    title = "Unallocated cash",
-                    subtitle = "Liquid cash free after goals & card bills",
-                    checked = showUnallocated,
-                    onCheckedChange = { showUnallocated = it }
-                )
-                CompactInsightToggleRow(
-                    emoji = "🌱",
-                    title = "Savings rate",
-                    subtitle = "Routine monthly savings & invest %",
-                    checked = showSavingsRate,
-                    onCheckedChange = { showSavingsRate = it }
-                )
-                CompactInsightToggleRow(
-                    emoji = "✨",
-                    title = "Zero-spend days",
-                    subtitle = "Count of mindful ${spec.symbol.trim()}0 spend days this month",
-                    checked = showZeroSpendDays,
-                    onCheckedChange = { showZeroSpendDays = it }
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val parsedHours = (workHoursStr.toIntOrNull() ?: settings.hourlyWorthWorkHoursPerMonth).coerceIn(1, 744)
-                    val parsedCustom = MoneyFormat.parseInputToMinor(customHourlyStr, spec) ?: settings.hourlyWorthCustomMinor
-                    onSave(
-                        hourlyAuto,
-                        parsedHours,
-                        parsedCustom,
-                        showTodaySpend,
-                        showHourlyWorth,
-                        showTodayHours,
-                        showDailyPace,
-                        showUnallocated,
-                        showSavingsRate,
-                        showZeroSpendDays,
-                    )
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
-            ) { Text("Save", color = Color.White) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
-    )
-}
-
-@Composable
 private fun CompactInsightToggleRow(
     emoji: String,
     title: String,
@@ -2304,7 +2358,7 @@ private fun CategoryEditorDialog(
     val spec = LocalCurrencySpec.current
     var name by remember { mutableStateOf(initial?.name.orEmpty()) }
     var emoji by remember { mutableStateOf(initial?.emoji ?: "🍜") }
-    var isEssential by remember { mutableStateOf(initial?.isEssential ?: true) }
+    var isEssential by remember { mutableStateOf(initial?.isEssential ?: false) }
     var budgetStr by remember {
         mutableStateOf(
             initial?.monthlyBudgetMinor

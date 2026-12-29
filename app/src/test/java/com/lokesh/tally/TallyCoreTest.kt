@@ -3364,4 +3364,22 @@ class TallyCoreTest {
         )
         assertEquals(listOf("Bills", "Food", "RefundCat", "BigRefund"), sortedCats.map { it.first })
     }
+
+    @Test
+    fun sectionB_settingsDefaultsAndHeatmapLevelThresholds() {
+        val defaults = AppSettings()
+        assertFalse(defaults.useMonthlySpendCap)
+        assertTrue(defaults.pulseShowBudgetBar)
+        assertEquals(1, defaults.pulseEnabledInsightCount)
+        assertEquals(2, defaults.copy(useMonthlySpendCap = true).pulseEnabledInsightCount)
+        assertEquals(1, defaults.copy(useMonthlySpendCap = true, pulseShowBudgetBar = false).pulseEnabledInsightCount)
+
+        assertEquals(0, com.lokesh.tally.ui.screens.heatmapLevelIndex(0L, 0f))
+        assertEquals(0, com.lokesh.tally.ui.screens.heatmapLevelIndex(0L, 0.9f))
+        assertEquals(1, com.lokesh.tally.ui.screens.heatmapLevelIndex(100_00L, 0.10f))
+        assertEquals(2, com.lokesh.tally.ui.screens.heatmapLevelIndex(200_00L, 0.30f))
+        assertEquals(3, com.lokesh.tally.ui.screens.heatmapLevelIndex(300_00L, 0.50f))
+        assertEquals(4, com.lokesh.tally.ui.screens.heatmapLevelIndex(400_00L, 0.75f))
+        assertEquals(5, com.lokesh.tally.ui.screens.heatmapLevelIndex(500_00L, 0.95f))
+    }
 }

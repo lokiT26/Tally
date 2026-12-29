@@ -26,7 +26,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.delay
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +62,7 @@ fun SmsReviewSheet(
     activeTimeline: TimelineEvent? = null,
     existingEntries: List<EntryWithItems>,
     onUpdateDraft: (PendingSmsItem) -> Unit,
+    onLiveTitleChange: (String?) -> Unit = {},
     onLinkLast4ToAccount: (accountId: Long, last4: String, asTarget: Boolean) -> Unit,
     onCreateAccountFromSms: (
         pendingItemId: Long,
@@ -112,6 +115,15 @@ fun SmsReviewSheet(
     var pendingCreateAccountReq by remember { mutableStateOf<SmsNewAccountRequest?>(null) }
     var pendingCreateInvReq by remember { mutableStateOf<SmsNewInvestmentRequest?>(null) }
     var pendingCreatePersonItemId by remember { mutableStateOf<Long?>(null) }
+    val liveTitleDrafts = remember { mutableStateMapOf<Long, String>() }
+
+    fun resolveItemWithLiveTitle(item: PendingSmsItem): PendingSmsItem {
+        val raw = liveTitleDrafts.remove(item.id) ?: return item
+        val cleaned = raw.trim().take(80)
+        return if (cleaned.isNotEmpty() && cleaned != item.suggestedTitle) {
+            item.copy(suggestedTitle = cleaned)
+        } else item
+    }
 
     // Auto-close page once user finishes reviewing everything
     LaunchedEffect(pendingItems.size) {
@@ -203,6 +215,10 @@ fun SmsReviewSheet(
                         pastEntries = pastEntriesRaw,
                         possibleDuplicateTitle = possibleDup,
                         onUpdateDraft = onUpdateDraft,
+                        onLiveTitleChange = { draft ->
+                            if (draft == null) liveTitleDrafts.remove(item.id)
+                            else liveTitleDrafts[item.id] = draft
+                        },
                         onLinkLast4ToAccount = onLinkLast4ToAccount,
                         onRequestCreateAccount = { asTarget ->
                             val assessment = IndianSmsEngine.assessPendingSms(item)
@@ -276,7 +292,11 @@ fun SmsReviewSheet(
                         onRequestCreatePerson = {
                             pendingCreatePersonItemId = item.id
                         },
-                        onConfirm = { onConfirmItem(item) },
+                        onConfirm = {
+                            val resolved = resolveItemWithLiveTitle(item)
+                            if (resolved != item) onUpdateDraft(resolved)
+                            onConfirmItem(resolved)
+                        },
                         onShowUnreadyHint = onShowHint,
                         onEditInQuickLog = { onEditInQuickLog(item) },
                         onDismiss = { onDismissItem(item) },
@@ -298,7 +318,14 @@ fun SmsReviewSheet(
                             .padding(horizontal = 18.dp, vertical = 12.dp)
                     ) {
                         Button(
-                            onClick = { onConfirmAllReady(readyItems) },
+                            onClick = {
+                                val resolvedList = readyItems.map { readyItem ->
+                                    val resolved = resolveItemWithLiveTitle(readyItem)
+                                    if (resolved != readyItem) onUpdateDraft(resolved)
+                                    resolved
+                                }
+                                onConfirmAllReady(resolvedList)
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(50.dp),
@@ -414,6 +441,7 @@ private fun PendingSmsReviewCard(
     pastEntries: List<LedgerEntry>,
     possibleDuplicateTitle: String?,
     onUpdateDraft: (PendingSmsItem) -> Unit,
+    onLiveTitleChange: (String?) -> Unit = {},
     onLinkLast4ToAccount: (accountId: Long, last4: String, asTarget: Boolean) -> Unit,
     onRequestCreateAccount: (asTarget: Boolean) -> Unit,
     onRequestCreateInvestment: () -> Unit,
@@ -435,12 +463,33 @@ private fun PendingSmsReviewCard(
     var showCategoryMenu by remember { mutableStateOf(false) }
     var showSubDetailMenu by remember { mutableStateOf(false) }
     var isEditingTitle by remember(item.id) { mutableStateOf(false) }
-    var draftTitle by remember(item.id, item.suggestedTitle) { mutableStateOf(item.suggestedTitle) }
+    var draftTitle by remember(item.id) { mutableStateOf(item.suggestedTitle) }
+    var hasFocusedOnce by remember(item.id, isEditingTitle) { mutableStateOf(false) }
+
+    val originalParsedTitle = remember(item.id, item.sender, item.rawBody, item.smsTimestampMillis, spec.code) {
+        IndianSmsEngine.parse(
+            sender = item.sender,
+            body = item.rawBody,
+            smsTimestampMillis = item.smsTimestampMillis,
+            spec = spec,
+        )?.suggestedTitle?.trim()?.takeIf { it.isNotEmpty() }
+            ?: item.merchant.trim().ifBlank { item.suggestedTitle }
+    }
+
+    LaunchedEffect(item.suggestedTitle) {
+        if (!isEditingTitle) {
+            draftTitle = item.suggestedTitle
+        }
+    }
 
     LaunchedEffect(isEditingTitle) {
         if (isEditingTitle) {
             runCatching { titleFocusRequester.requestFocus() }
         }
+    }
+
+    DisposableEffect(item.id) {
+        onDispose { onLiveTitleChange(null) }
     }
 
     val assessment = remember(
@@ -493,8 +542,8 @@ private fun PendingSmsReviewCard(
         }
     }
 
-    fun commitInlineTitle() {
-        val cleaned = draftTitle.trim().take(80)
+    fun persistTitle(raw: String) {
+        val cleaned = raw.trim().take(80)
         if (cleaned.isNotEmpty() && cleaned != item.suggestedTitle) {
             val updatedCatId = if (item.detectedType == EntryType.EXPENSE || isRefundMode) {
                 val hasDirectMatch = IndianSmsEngine.matchesKnownRetailMerchant(cleaned) ||
@@ -520,11 +569,27 @@ private fun PendingSmsReviewCard(
                     suggestedCategoryId = updatedCatId,
                 )
             )
-        } else {
-            draftTitle = item.suggestedTitle
         }
+    }
+
+    fun finishInlineTitleEdit() {
+        val cleaned = draftTitle.trim().take(80)
+        val target = cleaned.ifEmpty { originalParsedTitle }
+        draftTitle = target
+        persistTitle(target)
+        onLiveTitleChange(null)
         isEditingTitle = false
         focusManager.clearFocus()
+    }
+
+    LaunchedEffect(isEditingTitle, draftTitle) {
+        if (isEditingTitle) {
+            onLiveTitleChange(draftTitle)
+            delay(300L)
+            if (draftTitle.trim().isNotEmpty()) {
+                persistTitle(draftTitle)
+            }
+        }
     }
 
     val mainGroup = when (item.detectedType) {
@@ -744,7 +809,11 @@ private fun PendingSmsReviewCard(
                 ) {
                     BasicTextField(
                         value = draftTitle,
-                        onValueChange = { draftTitle = it.take(80) },
+                        onValueChange = {
+                            val next = it.take(80)
+                            draftTitle = next
+                            onLiveTitleChange(next)
+                        },
                         singleLine = true,
                         textStyle = MaterialTheme.typography.titleMedium.copy(color = t.text),
                         cursorBrush = SolidColor(t.accentStrong),
@@ -752,10 +821,22 @@ private fun PendingSmsReviewCard(
                             capitalization = KeyboardCapitalization.Sentences,
                             imeAction = ImeAction.Done,
                         ),
-                        keyboardActions = KeyboardActions(onDone = { commitInlineTitle() }),
+                        keyboardActions = KeyboardActions(onDone = { finishInlineTitleEdit() }),
                         modifier = Modifier
                             .weight(1f)
-                            .focusRequester(titleFocusRequester),
+                            .focusRequester(titleFocusRequester)
+                            .onFocusChanged { state ->
+                                if (state.isFocused) {
+                                    hasFocusedOnce = true
+                                } else if (hasFocusedOnce && isEditingTitle) {
+                                    val cleaned = draftTitle.trim().take(80)
+                                    val target = cleaned.ifEmpty { originalParsedTitle }
+                                    draftTitle = target
+                                    persistTitle(target)
+                                    onLiveTitleChange(null)
+                                    isEditingTitle = false
+                                }
+                            },
                         decorationBox = { inner ->
                             if (draftTitle.isEmpty()) {
                                 Text(
@@ -769,28 +850,21 @@ private fun PendingSmsReviewCard(
                             inner()
                         }
                     )
-                    Icon(
-                        Icons.Rounded.Close,
-                        contentDescription = "Cancel title edit",
-                        tint = t.textMuted,
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                draftTitle = item.suggestedTitle
-                                isEditingTitle = false
-                                focusManager.clearFocus()
-                            }
-                    )
-                    Icon(
-                        Icons.Rounded.CheckCircle,
-                        contentDescription = "Save title",
-                        tint = t.accentStrong,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .clickable { commitInlineTitle() }
-                    )
+                    if (draftTitle.trim() != originalParsedTitle.trim()) {
+                        Icon(
+                            Icons.Rounded.RestartAlt,
+                            contentDescription = "Reset title to SMS default",
+                            tint = t.textMuted,
+                            modifier = Modifier
+                                .size(19.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    draftTitle = originalParsedTitle
+                                    persistTitle(originalParsedTitle)
+                                    onLiveTitleChange(null)
+                                }
+                        )
+                    }
                 }
             } else {
                 Row(

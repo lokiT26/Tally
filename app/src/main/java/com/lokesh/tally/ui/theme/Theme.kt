@@ -53,6 +53,7 @@ val TallyTypography = Typography(
 @Immutable
 data class TallyColors(
     val dark: Boolean,
+    val amoled: Boolean = false,
     val bg: Color,
     val card: Color,
     val cardAlt: Color,
@@ -76,6 +77,7 @@ val LocalHapticsEnabled = staticCompositionLocalOf { true }
 
 fun lightTally(a: Accent) = TallyColors(
     dark = false,
+    amoled = false,
     bg = Color(0xFFF7F5F2),
     card = Color.White,
     cardAlt = Color(0xFFF0EDE8),
@@ -94,6 +96,7 @@ fun lightTally(a: Accent) = TallyColors(
 
 fun darkTally(a: Accent, amoled: Boolean) = TallyColors(
     dark = true,
+    amoled = amoled,
     bg = if (amoled) Color.Black else Color(0xFF121214),
     card = if (amoled) Color(0xFF111114) else Color(0xFF1C1C21),
     cardAlt = if (amoled) Color(0xFF1A1A1F) else Color(0xFF26262D),
