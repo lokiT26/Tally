@@ -13,6 +13,7 @@ import com.lokesh.tally.data.*
 import com.lokesh.tally.util.CurrencySpec
 import com.lokesh.tally.util.Dates
 import com.lokesh.tally.util.HourlyWorth
+import com.lokesh.tally.util.MoneyFormat
 import com.lokesh.tally.util.ParsedPdfStatement
 import com.lokesh.tally.util.PdfStatementParseOutcome
 import com.lokesh.tally.util.PdfStatementParser
@@ -239,6 +240,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         refreshSavedStatementDrafts()
         viewModelScope.launch {
             repo.cleanupOrphanStatementCreatedAccounts()
+            repo.advanceOverdueRecurringRules()
         }
     }
 
@@ -421,17 +423,13 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             emergencyTotal.toFloat() / rollingMonthlyEssential.toFloat()
         } else 0f
 
-        val recurringMonthlyIncome = rules
-            .filter { it.active && it.entryType == EntryType.INCOME }
-            .sumOf { HourlyWorth.normalizeRecurringIncomeToMonthly(it.amountMinor, it.frequency) }
-
         val hourlyWorthMinor = HourlyWorth.computeHourlyWorthMinor(
             autoFromIncome = settings.hourlyWorthAuto,
             workHoursPerMonth = settings.hourlyWorthWorkHoursPerMonth,
             customHourlyMinor = settings.hourlyWorthCustomMinor,
             incomeThisMonthMinor = incomeMonth,
             incomeRolling30dMinor = incomeRolling30d,
-            recurringMonthlyIncomeMinor = recurringMonthlyIncome,
+            recurringMonthlyIncomeMinor = 0L,
             scaleFactor = settings.currencySpec.scaleFactor,
         )
 
@@ -467,13 +465,16 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
                 val due = cs.nextDueEpochDay ?: continue
                 // When a card has a billing cycle, only unpaid statement balance is due (new unbilled swipes wait for next statement)
                 val dueAmt = if (cs.account.billingDayOfMonth != null) cs.statementDueMinor else cs.account.cachedBalanceMinor
-                if (dueAmt > 0L && (due - today) in -31L..20L) {
-                    val last4 = cs.account.last4Digits.takeIf { it.isNotBlank() }?.let { " •• $it" }.orEmpty()
+                if (dueAmt > 0L && (due - today) in -31L..5L) {
+                    val last4 = cs.account.last4Digits.takeIf { it.isNotBlank() }?.let { " ••$it" }.orEmpty()
+                    val unbilledHint = if (cs.unbilledMinor > 0L) {
+                        " · Unbilled ${MoneyFormat.formatCompact(cs.unbilledMinor, settings.currencySpec, masked = settings.privacyBlur)}"
+                    } else ""
                     add(
                         UpcomingDueItem(
                             key = "card_${cs.account.id}",
                             title = "${cs.account.name} Bill",
-                            subtitle = "💳$last4",
+                            subtitle = "💳$last4$unbilledHint",
                             amountMinor = dueAmt,
                             dueEpochDay = due,
                             isCreditCardBill = true,
@@ -483,11 +484,11 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             for (r in rules) {
-                if (r.active && (r.nextEpochDay - today) in -10L..16L) {
+                if (r.active && (r.nextEpochDay - today) in -2L..3L) {
                     val ruleTag = when (r.entryType) {
-                        EntryType.INVEST_BUY -> "📈 SIP"
-                        EntryType.INCOME -> "💰 Income"
-                        else -> "↻ Bill"
+                        EntryType.INVEST_BUY -> "📈 SIP reminder"
+                        EntryType.INCOME -> "💰 Income reminder"
+                        else -> "🔔 Bill reminder"
                     }
                     add(
                         UpcomingDueItem(
@@ -502,7 +503,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             for (loan in emiLoans) {
-                if (loan.active && (loan.nextDueEpochDay - today) in -10L..16L) {
+                if (loan.active && (loan.nextDueEpochDay - today) in -2L..3L) {
                     add(
                         UpcomingDueItem(
                             key = "emi_${loan.id}",
@@ -745,7 +746,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveRecurringRule(rule: RecurringRule) = viewModelScope.launch { repo.saveRecurringRule(rule) }
     fun deleteRecurringRule(rule: RecurringRule) = viewModelScope.launch { repo.deleteRecurringRule(rule) }
-    fun executeRecurringRule(ruleId: Long) = viewModelScope.launch { repo.executeRecurringRuleNow(ruleId) }
+    fun dismissRecurringReminder(ruleId: Long) = viewModelScope.launch { repo.dismissRecurringRuleCycle(ruleId) }
 
     // ---------- Trips & Timelines ----------
     fun refreshAutoEndedTimelines() = viewModelScope.launch { repo.refreshAutoEndedTimelines() }

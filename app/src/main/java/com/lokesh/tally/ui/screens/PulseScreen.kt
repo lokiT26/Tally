@@ -70,7 +70,8 @@ fun PulseScreen(
     onTogglePrivacyBlur: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit,
-    onPayUpcoming: (UpcomingDueItem) -> Unit,
+    onDismissReminder: (UpcomingDueItem) -> Unit,
+    onOpenUpcomingInVaults: (UpcomingDueItem) -> Unit,
     onOpenEntry: (EntryWithItems) -> Unit,
     onDeleteEntry: (EntryWithItems) -> Unit,
     onPreviewReceipt: (String) -> Unit,
@@ -359,15 +360,15 @@ fun PulseScreen(
             }
         }
 
-        // Upcoming Bills, SIPs & Credit Card Dues (Smart-capped at 3 like Tidy!)
+        // Upcoming Bills, EMIs & Reminders (Collapsed to 1 card by default so Today stays prominent)
         if (metrics.upcomingItems.isNotEmpty() && (filterIndex == 0 || filterIndex == 3)) {
             val allUpcoming = metrics.upcomingItems
-            val visibleUpcoming = if (showAllUpcoming) allUpcoming else allUpcoming.take(3)
+            val visibleUpcoming = if (showAllUpcoming) allUpcoming else allUpcoming.take(1)
             item(key = "upcoming_header") {
                 SectionHeader(
                     title = "Upcoming",
                     count = allUpcoming.size,
-                    trailing = if (allUpcoming.size > 3) {
+                    trailing = if (allUpcoming.size > 1) {
                         {
                             Text(
                                 if (showAllUpcoming) "Show less" else "Show all (${allUpcoming.size})",
@@ -387,7 +388,13 @@ fun PulseScreen(
                     daysLeft <= 4L -> "In ${daysLeft}d"
                     else -> "Due ${Dates.formatDayLabel(up.dueEpochDay)}"
                 }
-                val urgent = daysLeft <= 3L
+                val urgent = daysLeft <= 2L
+                val isReminder = up.ruleId != null
+                val titleText = if (up.amountMinor > 0L) {
+                    "${up.title} · ${fmtMoney(up.amountMinor)}"
+                } else {
+                    up.title
+                }
 
                 Row(
                     Modifier
@@ -395,12 +402,13 @@ fun PulseScreen(
                         .padding(vertical = 4.dp)
                         .clip(RoundedCornerShape(24.dp))
                         .background(t.card)
+                        .then(if (!isReminder) Modifier.clickable { onOpenUpcomingInVaults(up) } else Modifier)
                         .padding(horizontal = 16.dp, vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            "${up.title} · ${fmtMoney(up.amountMinor)}",
+                            titleText,
                             style = MaterialTheme.typography.titleMedium,
                             color = t.text
                         )
@@ -414,21 +422,39 @@ fun PulseScreen(
                             MetaChip(up.subtitle)
                         }
                     }
-                    Row(
-                        Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(t.accentSoft)
-                            .clickable { onPayUpcoming(up) }
-                            .padding(horizontal = 13.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Rounded.Check, null, tint = t.accentStrong, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            if (up.isCreditCardBill) "Pay" else "Log",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = t.accentStrong
-                        )
+                    if (isReminder) {
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(t.accentSoft)
+                                .clickable { onDismissReminder(up) }
+                                .padding(horizontal = 13.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Check, null, tint = t.accentStrong, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "Done",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = t.accentStrong
+                            )
+                        }
+                    } else {
+                        Row(
+                            Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(t.cardAlt)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Vaults",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = t.textMuted
+                            )
+                            Spacer(Modifier.width(2.dp))
+                            Icon(Icons.Rounded.ChevronRight, null, tint = t.textMuted, modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             }

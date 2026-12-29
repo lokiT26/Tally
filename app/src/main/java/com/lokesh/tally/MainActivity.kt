@@ -434,32 +434,15 @@ private fun TallyRootApp(
                     },
                     onOpenSearch = { overlay = TallyOverlay.Search },
                     onOpenSettings = { overlay = TallyOverlay.Settings },
-                    onPayUpcoming = { up ->
-                        if (s.haptics) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        when {
-                            up.isCreditCardBill && up.cardId != null -> {
-                                val card = accounts.firstOrNull { it.id == up.cardId }
-                                val liq = accounts.firstOrNull { AccountKind.isLiquid(it.kind) }
-                                if (card != null && liq != null) {
-                                    vm.payCardBill(liq.id, card, up.amountMinor)
-                                    showUndoSnackbar("Paid ${card.name} bill from ${liq.name}")
-                                } else {
-                                    tab = 2
-                                }
-                            }
-                            up.ruleId != null -> {
-                                vm.executeRecurringRule(up.ruleId)
-                                showUndoSnackbar("Logged ${up.title}")
-                            }
-                            up.emiLoanId != null -> {
-                                val loan = emiLoans.firstOrNull { it.id == up.emiLoanId }
-                                val fallback = loan?.linkedCardAccountId ?: accounts.firstOrNull()?.id
-                                if (loan != null && fallback != null) {
-                                    vm.logEmiInstallment(loan, fallback)
-                                    showUndoSnackbar("Logged ${loan.title} installment")
-                                }
-                            }
-                        }
+                    onDismissReminder = { up ->
+                        if (s.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        up.ruleId?.let { vm.dismissRecurringReminder(it) }
+                        showUndoSnackbar("Marked ${up.title} done")
+                    },
+                    onOpenUpcomingInVaults = { up ->
+                        vm.sessionUi.vaultsFilterTab = if (up.isCreditCardBill) 1 else 4
+                        vm.sessionUi.vaultsScrollTopTrigger++
+                        tab = 2
                     },
                     onOpenEntry = { editingEntry = it },
                     onDeleteEntry = ::deleteEntryWithUndo,

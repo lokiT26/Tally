@@ -3382,4 +3382,77 @@ class TallyCoreTest {
         assertEquals(4, com.lokesh.tally.ui.screens.heatmapLevelIndex(400_00L, 0.75f))
         assertEquals(5, com.lokesh.tally.ui.screens.heatmapLevelIndex(500_00L, 0.95f))
     }
+
+    @Test
+    fun reminderRolloverAndAiPromptSuite_handleEmptySparseAndPrivacyMasking() {
+        val today = java.time.LocalDate.of(2026, 12, 29).toEpochDay()
+        // Rolling forward preserves monthly anchor and advances past today - 2
+        val oldDue = java.time.LocalDate.of(2026, 10, 5).toEpochDay()
+        val rolled = TallyRepository.computeNextReminderEpochDay(oldDue, "MONTHLY", today)
+        assertTrue("Expected rolled date >= today - 2", rolled >= today - 2L)
+        assertEquals(5, java.time.LocalDate.ofEpochDay(rolled).dayOfMonth)
+
+        // Upcoming/current reminder advances exactly one cycle
+        val todayDue = today
+        val nextMonth = TallyRepository.computeNextReminderEpochDay(todayDue, "MONTHLY", today)
+        assertEquals(java.time.LocalDate.ofEpochDay(today).plusMonths(1).toEpochDay(), nextMonth)
+
+        // 1. Empty ledger: no crashes, clear statusBanner, 4 cards present
+        val emptySuite = com.lokesh.tally.util.AiAdvisorPrompts.buildSuite(
+            window = com.lokesh.tally.util.AiPromptWindow.LAST_30_DAYS,
+            maskNames = false,
+            todayEpochDay = today,
+            settings = AppSettings(),
+            accounts = emptyList(),
+            categories = emptyList(),
+            streams = emptyList(),
+            funds = emptyList(),
+            investments = emptyList(),
+            emiLoans = emptyList(),
+            people = emptyList(),
+            entries = emptyList(),
+        )
+        assertFalse(emptySuite.hasAnyLedgerData)
+        assertNotNull(emptySuite.statusBanner)
+        assertEquals(4, emptySuite.cards.size)
+
+        // 2. Sparse & zero-income window injects guardrails and maskNames strips real identifiers
+        val secretAcc = Account(id = 1L, name = "HDFC Secret Savings", kind = AccountKind.BANK, cachedBalanceMinor = 50_000_00L)
+        val secretCard = Account(id = 2L, name = "Axis Secret Card", kind = AccountKind.CREDIT_CARD, creditLimitMinor = 100_000_00L, cachedBalanceMinor = 12_000_00L)
+        val secretFund = VirtualFund(id = 1L, name = "My Private Emergency", fundType = FundType.EMERGENCY, allocatedMinor = 25_000_00L)
+        val secretInv = Investment(id = 1L, name = "Secret Nifty Index", assetClass = AssetClass.MUTUAL_FUND, investedPrincipalMinor = 40_000_00L)
+        val secretPerson = Person(id = 1L, name = "Rahul Secret", netBalanceMinor = 2_000_00L)
+        val secretLoan = EmiLoan(id = 1L, title = "Secret Laptop EMI", kind = "CARD_EMI", linkedCardAccountId = 2L, principalMinor = 60_000_00L, remainingPrincipalMinor = 30_000_00L, monthlyInstallmentMinor = 5_000_00L, totalMonths = 12, paidMonths = 6, nextDueEpochDay = today + 2L)
+        val foodCat = Category(id = 1L, name = "Food", emoji = "🍜", isEssential = false)
+        val sparseEntries = listOf(
+            LedgerEntry(id = 1L, type = EntryType.EXPENSE, amountMinor = 500_00L, baseAmountMinor = 500_00L, title = "Secret Cafe Spend", epochDay = today, accountId = 1L, categoryId = 1L)
+        )
+
+        val maskedSuite = com.lokesh.tally.util.AiAdvisorPrompts.buildSuite(
+            window = com.lokesh.tally.util.AiPromptWindow.THIS_MONTH,
+            maskNames = true,
+            todayEpochDay = today,
+            settings = AppSettings(),
+            accounts = listOf(secretAcc, secretCard),
+            categories = listOf(foodCat),
+            streams = listOf(IncomeStream(id = 1L, name = "Secret Employer")),
+            funds = listOf(secretFund),
+            investments = listOf(secretInv),
+            emiLoans = listOf(secretLoan),
+            people = listOf(secretPerson),
+            entries = sparseEntries,
+        )
+        assertTrue(maskedSuite.hasAnyLedgerData)
+        maskedSuite.cards.forEach { card ->
+            assertTrue("Expected guardrails in ${card.id}", card.prompt.contains("[CONTEXT NOTES FOR AI]"))
+            assertFalse("Bank leaked in ${card.id}", card.prompt.contains("HDFC Secret Savings"))
+            assertFalse("Card leaked in ${card.id}", card.prompt.contains("Axis Secret Card"))
+            assertFalse("Fund leaked in ${card.id}", card.prompt.contains("My Private Emergency"))
+            assertFalse("Inv leaked in ${card.id}", card.prompt.contains("Secret Nifty Index"))
+            assertFalse("Person leaked in ${card.id}", card.prompt.contains("Rahul Secret"))
+            assertFalse("Loan leaked in ${card.id}", card.prompt.contains("Secret Laptop EMI"))
+            assertFalse("Title leaked in ${card.id}", card.prompt.contains("Secret Cafe Spend"))
+            assertFalse("Stream leaked in ${card.id}", card.prompt.contains("Secret Employer"))
+        }
+    }
 }

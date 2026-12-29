@@ -3,6 +3,9 @@ package com.lokesh.tally.data
 import android.content.Context
 import androidx.room.withTransaction
 import com.lokesh.tally.reminder.TallyReminders
+import com.lokesh.tally.util.AiAdvisorPrompts
+import com.lokesh.tally.util.AiPromptSuite
+import com.lokesh.tally.util.AiPromptWindow
 import com.lokesh.tally.util.CurrencySpec
 import com.lokesh.tally.util.Dates
 import com.lokesh.tally.util.IndianSmsEngine
@@ -75,6 +78,19 @@ class TallyRepository private constructor(val appContext: Context) {
         }
 
         fun splitSourceRef(incomeEntryId: Long): String = "split_src:$incomeEntryId"
+
+        internal fun computeNextReminderEpochDay(
+            currentNextEpochDay: Long,
+            frequency: String,
+            todayEpochDay: Long = Dates.todayEpochDay(),
+        ): Long {
+            var next = Dates.nextRecurringDay(currentNextEpochDay, frequency)
+            val minVisible = todayEpochDay - 2L
+            while (next < minVisible) {
+                next = Dates.nextRecurringDay(next, frequency)
+            }
+            return next
+        }
 
         fun buildSearchableText(
             entry: LedgerEntry,
@@ -1185,6 +1201,12 @@ class TallyRepository private constructor(val appContext: Context) {
 
         val changedLoans = emiLoans.mapNotNull { loan ->
             val totalPaid = (loan.initialPaidMonths + (emiLedgerCount[loan.id] ?: 0)).coerceIn(0, loan.totalMonths.coerceAtLeast(1))
+            val deltaMonths = totalPaid - loan.paidMonths
+            val syncedNextDue = if (deltaMonths != 0) {
+                java.time.LocalDate.ofEpochDay(loan.nextDueEpochDay).plusMonths(deltaMonths.toLong()).toEpochDay()
+            } else {
+                loan.nextDueEpochDay
+            }
             val remPrincipal = if (totalPaid >= loan.totalMonths) {
                 0L
             } else {
@@ -1193,6 +1215,7 @@ class TallyRepository private constructor(val appContext: Context) {
             val updated = loan.copy(
                 paidMonths = totalPaid,
                 remainingPrincipalMinor = remPrincipal,
+                nextDueEpochDay = syncedNextDue,
                 active = totalPaid < loan.totalMonths,
             )
             if (updated != loan) updated else null
@@ -1712,9 +1735,18 @@ class TallyRepository private constructor(val appContext: Context) {
 
     suspend fun saveEmiLoan(loan: EmiLoan): Long = withContext(Dispatchers.IO) {
         db.withTransaction {
+            val existingEmiCount = if (loan.id == 0L) {
+                0
+            } else {
+                dao.getAllEntriesChronological().count {
+                    it.type == EntryType.LOAN_EMI_PAYMENT && it.emiLoanId == loan.id
+                }
+            }
+            val syncedPaid = (loan.initialPaidMonths + existingEmiCount).coerceIn(0, loan.totalMonths.coerceAtLeast(1))
             val clean = loan.copy(
                 linkedCardAccountId = loan.linkedCardAccountId?.takeIf { it > 0L },
                 categoryId = loan.categoryId?.takeIf { it > 0L },
+                paidMonths = syncedPaid,
                 isSample = false,
             )
             val id = if (clean.id == 0L) dao.insertEmiLoan(clean) else {
@@ -1776,12 +1808,6 @@ class TallyRepository private constructor(val appContext: Context) {
                 emiLoanId = loan.id,
             )
         )
-        val refreshed = dao.getEmiLoan(loan.id)
-        if (refreshed != null && refreshed.active) {
-            dao.updateEmiLoan(
-                refreshed.copy(nextDueEpochDay = Dates.nextRecurringDay(loan.nextDueEpochDay, "MONTHLY"))
-            )
-        }
         entryId
     }
 
@@ -1814,103 +1840,51 @@ class TallyRepository private constructor(val appContext: Context) {
         dao.deleteRecurringRule(rule)
     }
 
-    suspend fun executeRecurringRuleNow(ruleId: Long): Long? = withContext(Dispatchers.IO) {
-        val rule = dao.getRecurringRule(ruleId) ?: return@withContext null
-        val entryId = saveEntry(
-            LedgerEntry(
-                type = rule.entryType,
-                amountMinor = rule.amountMinor,
-                currencyCode = rule.currencyCode,
-                title = rule.title,
-                note = rule.notes,
-                epochDay = Dates.todayEpochDay(),
-                timeMinutes = Dates.nowMinutes(),
-                accountId = rule.accountId,
-                targetAccountId = rule.targetAccountId,
-                categoryId = rule.categoryId,
-                incomeStreamId = rule.incomeStreamId,
-                investmentId = rule.investmentId,
-                virtualFundId = rule.virtualFundId,
-            )
-        )
-        val nextDay = Dates.nextRecurringDay(rule.nextEpochDay.coerceAtLeast(Dates.todayEpochDay()), rule.frequency)
+    suspend fun dismissRecurringRuleCycle(ruleId: Long) = withContext(Dispatchers.IO) {
+        val rule = dao.getRecurringRule(ruleId) ?: return@withContext
+        val nextDay = computeNextReminderEpochDay(rule.nextEpochDay, rule.frequency, Dates.todayEpochDay())
         val updated = rule.copy(nextEpochDay = nextDay)
         dao.updateRecurringRule(updated)
         if (updated.active) {
             TallyReminders.scheduleRule(appContext, updated.id, nextDay, updated.reminderMinutes ?: 540)
         }
-        entryId
     }
 
-    // ---------- Offline "Bring Your Own AI" Advisor & Statement Importer ----------
-
-    suspend fun buildAiAdvisorPrompt(): String = withContext(Dispatchers.IO) {
-        val s = settings.current()
-        val spec = s.currencySpec
-        val accountsById = dao.getAllAccounts().associateBy { it.id }
-        val cats = dao.getAllCategories().filter { !it.archived }
-        val streams = dao.getAllIncomeStreams().filter { !it.archived }
-        val funds = dao.getAllVirtualFunds().filter { !it.archived }
-        val invs = dao.getAllInvestments().filter { !it.archived }
-        val entries = dao.getAllEntriesChronological()
-        val cutoff = Dates.todayEpochDay() - 30L
-        val last30 = entries.filter { it.epochDay >= cutoff }
-
-        val income30 = last30
-            .filter { it.type == EntryType.INCOME && !IndianSmsEngine.isNonIncomeRefundOrCardCredit(it, accountsById) }
-            .sumOf { it.baseAmountMinor }
-        val refund30 = last30
-            .filter { IndianSmsEngine.isNonIncomeRefundOrCardCredit(it, accountsById) }
-            .sumOf { it.baseAmountMinor }
-        val routineSpend30 = (last30.filter { it.type == EntryType.EXPENSE }.sumOf { it.personalExpenseMinor } - refund30).coerceAtLeast(0L)
-        val loanEmi30 = last30.filter { it.type == EntryType.LOAN_EMI_PAYMENT }.sumOf { it.baseAmountMinor }
-        val spend30 = routineSpend30 + loanEmi30
-        val investBuy30 = last30.filter { it.type == EntryType.INVEST_BUY }.sumOf { it.baseAmountMinor }
-        val investSell30 = last30.filter { it.type == EntryType.INVEST_SELL }.sumOf { it.baseAmountMinor }
-        val invest30 = (investBuy30 - investSell30).coerceAtLeast(0L)
-
-        val catBreakdown = buildList {
-            for (c in cats) {
-                val gross = last30.filter { it.type == EntryType.EXPENSE && it.categoryId == c.id }.sumOf { it.personalExpenseMinor }
-                val catRefund = last30.filter { IndianSmsEngine.isNonIncomeRefundOrCardCredit(it, accountsById) && it.categoryId == c.id }.sumOf { it.baseAmountMinor }
-                val sum = (gross - catRefund).coerceAtLeast(0L)
-                if (sum > 0L) {
-                    add("- ${c.name} (${if (c.isEssential) "Essential" else "Lifestyle"}): ${MoneyFormat.format(sum, spec)}")
+    suspend fun advanceOverdueRecurringRules(todayEpochDay: Long = Dates.todayEpochDay()) = withContext(Dispatchers.IO) {
+        val minVisible = todayEpochDay - 2L
+        for (rule in dao.getActiveRecurringRules()) {
+            if (rule.nextEpochDay < minVisible) {
+                var next = rule.nextEpochDay
+                while (next < minVisible) {
+                    next = Dates.nextRecurringDay(next, rule.frequency)
                 }
+                val updated = rule.copy(nextEpochDay = next)
+                dao.updateRecurringRule(updated)
+                TallyReminders.scheduleRule(appContext, updated.id, next, updated.reminderMinutes ?: 540)
             }
-            if (loanEmi30 > 0L) {
-                add("- Loan EMIs (Essential): ${MoneyFormat.format(loanEmi30, spec)}")
-            }
-        }.joinToString("\n")
-
-        val fundLines = funds.joinToString("\n") { f ->
-            val tgt = f.targetMinor?.let { " / target ${MoneyFormat.format(it, spec)}" } ?: ""
-            "- ${f.name} (${f.fundType}): ${MoneyFormat.format(f.allocatedMinor, spec)}$tgt"
         }
-        val invLines = invs.joinToString("\n") { i ->
-            "- ${i.name} (${i.assetClass}): Invested ${MoneyFormat.format(i.investedPrincipalMinor, spec)}"
-        }
+    }
 
-        """
-        Act as my calm, practical personal financial advisor. Analyze my last 30 days of offline Tally summary below (${spec.code}) and give me:
-        1. Three crisp observations on my cashflow, Essentials-vs-Lifestyle balance, and savings/investing rate.
-        2. Specific recommendations for my Emergency Fund runway, Goal Funds, and Investment allocation.
-        3. One high-impact habit tweak for next month.
+    // ---------- Offline "Bring Your Own AI" Advisor ----------
 
-        --- LAST 30 DAYS SUMMARY ---
-        Income: ${MoneyFormat.format(income30, spec)} (Streams: ${streams.joinToString { it.name }})
-        Personal Expenses: ${MoneyFormat.format(spend30, spec)}
-        Invested: ${MoneyFormat.format(invest30, spec)}
-
-        Category Spend:
-        ${catBreakdown.ifBlank { "- None logged yet" }}
-
-        Purpose Funds:
-        ${fundLines.ifBlank { "- None configured" }}
-
-        Investments:
-        ${invLines.ifBlank { "- None configured" }}
-        """.trimIndent()
+    suspend fun buildAiAdvisorPromptSuite(
+        window: AiPromptWindow = AiPromptWindow.LAST_30_DAYS,
+        maskNames: Boolean = false,
+    ): AiPromptSuite = withContext(Dispatchers.IO) {
+        AiAdvisorPrompts.buildSuite(
+            window = window,
+            maskNames = maskNames,
+            todayEpochDay = Dates.todayEpochDay(),
+            settings = settings.current(),
+            accounts = dao.getAllAccounts(),
+            categories = dao.getAllCategories(),
+            streams = dao.getAllIncomeStreams(),
+            funds = dao.getAllVirtualFunds(),
+            investments = dao.getAllInvestments(),
+            emiLoans = dao.getAllEmiLoans(),
+            people = dao.getAllPeople(),
+            entries = dao.getAllEntriesChronological(),
+        )
     }
 
     suspend fun undoImportBatchById(

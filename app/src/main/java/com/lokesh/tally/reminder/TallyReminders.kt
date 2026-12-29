@@ -49,6 +49,7 @@ object TallyReminders {
     }
 
     suspend fun rescheduleAll(context: Context, repo: TallyRepository) {
+        repo.advanceOverdueRecurringRules()
         val rules = repo.dao.getActiveRecurringRules()
         rules.forEach { scheduleRule(context, it.id, it.nextEpochDay, it.reminderMinutes ?: 540) }
 
@@ -177,14 +178,20 @@ class ReminderReceiver : BroadcastReceiver() {
                             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                         )
 
+                        val titleText = if (rule.amountMinor > 0L) {
+                            "${rule.title} · $formattedAmt"
+                        } else {
+                            rule.title
+                        }
+                        val freqLabel = rule.frequency.lowercase().replaceFirstChar { it.uppercase() }
                         val notif = NotificationCompat.Builder(context, TallyReminders.CHANNEL_ID)
                             .setSmallIcon(R.drawable.ic_notif_tally)
-                            .setContentTitle("${rule.title} · $formattedAmt")
-                            .setContentText("Scheduled ${rule.frequency.lowercase()} entry is due")
+                            .setContentTitle(titleText)
+                            .setContentText("Reminder · $freqLabel alert (no auto-logging)")
                             .setPriority(NotificationCompat.PRIORITY_HIGH)
                             .setAutoCancel(true)
                             .setContentIntent(openPi)
-                            .addAction(0, "✓ Log Now", logPaidPi)
+                            .addAction(0, "✓ Done", logPaidPi)
                             .addAction(0, "Snooze 1d", snoozePi)
                             .build()
                         nm.notify(10_000 + ruleId.toInt(), notif)
@@ -192,7 +199,7 @@ class ReminderReceiver : BroadcastReceiver() {
 
                     TallyReminders.ACTION_LOG_PAID -> {
                         val ruleId = intent.getLongExtra(TallyReminders.EXTRA_RULE_ID, -1L)
-                        repo.executeRecurringRuleNow(ruleId)
+                        repo.dismissRecurringRuleCycle(ruleId)
                         nm.cancel(10_000 + ruleId.toInt())
                     }
 

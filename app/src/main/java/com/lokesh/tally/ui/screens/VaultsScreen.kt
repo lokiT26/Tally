@@ -522,7 +522,7 @@ fun VaultsScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         if (metrics.rollingMonthlyEssentialMinor > 0L) {
-                            "Covers $monthsStr of $targetStr months essentials (${fmtMoney(metrics.rollingMonthlyEssentialMinor, compact = true)}/mo baseline)"
+                            "Lasts $monthsStr ${if (monthsStr == "1.0") "month" else "months"} · Goal: $targetStr ${if (targetStr == "1") "month" else "months"} (~${fmtMoney(metrics.rollingMonthlyEssentialMinor, compact = true)}/mo essentials)"
                         } else {
                             "Log essential expenses (or set a monthly budget) to calculate runway"
                         },

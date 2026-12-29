@@ -70,6 +70,8 @@ import com.lokesh.tally.ui.theme.LocalCurrencySpec
 import com.lokesh.tally.ui.theme.LocalHapticsEnabled
 import com.lokesh.tally.ui.theme.Palette
 import com.lokesh.tally.ui.theme.tally
+import com.lokesh.tally.util.AiPromptSuite
+import com.lokesh.tally.util.AiPromptWindow
 import com.lokesh.tally.util.CurrencySpec
 import com.lokesh.tally.util.Dates
 import com.lokesh.tally.util.GroupingStyle
@@ -84,7 +86,12 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
 
-private enum class SettingsSubScreen { MAIN, OPTIONAL, HOME_CARD }
+private enum class SettingsSubScreen(val depth: Int) {
+    MAIN(0),
+    OPTIONAL(1),
+    HOME_CARD(2),
+    AI_PROMPTS(2),
+}
 
 @Composable
 fun SettingsScreen(
@@ -118,6 +125,7 @@ fun SettingsScreen(
     val mainSettingsListState = rememberLazyListState()
     val optionalSettingsListState = rememberLazyListState()
     val homeCardListState = rememberLazyListState()
+    val aiPromptsListState = rememberLazyListState()
 
     var nameInput by remember(settings.userName) { mutableStateOf(settings.userName) }
     var showCurrencyDialog by remember { mutableStateOf(false) }
@@ -147,7 +155,6 @@ fun SettingsScreen(
     var showExportPickerDialog by remember { mutableStateOf(false) }
     var showLedgerDetailsDialog by remember { mutableStateOf(false) }
     var ledgerLastCheckedNote by remember { mutableStateOf("Verified just now") }
-    var aiAdvisorPromptText by remember { mutableStateOf<String?>(null) }
 
     var batteryUnrestricted by remember {
         mutableStateOf(
@@ -168,7 +175,8 @@ fun SettingsScreen(
 
     BackHandler(enabled = subScreen != SettingsSubScreen.MAIN) {
         subScreen = when (subScreen) {
-            SettingsSubScreen.HOME_CARD -> SettingsSubScreen.OPTIONAL
+            SettingsSubScreen.HOME_CARD,
+            SettingsSubScreen.AI_PROMPTS -> SettingsSubScreen.OPTIONAL
             SettingsSubScreen.OPTIONAL -> SettingsSubScreen.MAIN
             SettingsSubScreen.MAIN -> SettingsSubScreen.MAIN
         }
@@ -254,7 +262,7 @@ fun SettingsScreen(
     AnimatedContent(
         targetState = subScreen,
         transitionSpec = {
-            if (targetState.ordinal > initialState.ordinal) {
+            if (targetState.depth >= initialState.depth) {
                 (slideInHorizontally(tween(220)) { it / 4 } + fadeIn(tween(180))) togetherWith
                     (slideOutHorizontally(tween(180)) { -it / 5 } + fadeOut(tween(140)))
             } else {
@@ -264,7 +272,250 @@ fun SettingsScreen(
         },
         label = "settings_subscreen"
     ) { currentSubScreen ->
-        if (currentSubScreen == SettingsSubScreen.HOME_CARD) {
+        if (currentSubScreen == SettingsSubScreen.AI_PROMPTS) {
+            var selectedWindow by rememberSaveable { mutableStateOf(AiPromptWindow.LAST_30_DAYS) }
+            var maskNames by rememberSaveable { mutableStateOf(false) }
+            var expandedCardId by rememberSaveable { mutableStateOf<String?>(null) }
+            var suite by remember { mutableStateOf<AiPromptSuite?>(null) }
+
+            LaunchedEffect(selectedWindow, maskNames, settings) {
+                suite = vm.repo.buildAiAdvisorPromptSuite(selectedWindow, maskNames)
+            }
+
+            LazyColumn(
+                state = aiPromptsListState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                item(key = "ai_topbar") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconBubble(Icons.AutoMirrored.Rounded.ArrowBack, onClick = { subScreen = SettingsSubScreen.OPTIONAL })
+                        Spacer(Modifier.width(14.dp))
+                        Column {
+                            Text("AI Advisor Prompts", style = MaterialTheme.typography.headlineMedium, color = t.text)
+                            Text(
+                                "100% offline · copy or share into any AI app",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = t.textMuted
+                            )
+                        }
+                    }
+                }
+
+                item(key = "ai_controls") {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(t.card)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(50))
+                                .background(t.cardAlt)
+                                .padding(4.dp)
+                        ) {
+                            AiPromptWindow.entries.forEach { win ->
+                                val active = selectedWindow == win
+                                Box(
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (active) t.card else Color.Transparent)
+                                        .clickable { selectedWindow = win }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        win.label,
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        color = if (active) t.text else t.textMuted,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+
+                        SettingsCompactToggleRow(
+                            icon = Icons.Rounded.PrivacyTip,
+                            title = "Hide real account & fund names",
+                            checked = maskNames,
+                            onCheckedChange = { maskNames = it }
+                        )
+                    }
+                }
+
+                val currentSuite = suite
+                currentSuite?.statusBanner?.let { banner ->
+                    item(key = "ai_banner") {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(t.accentSoft)
+                                .border(1.dp, t.accentStrong.copy(alpha = 0.25f), RoundedCornerShape(18.dp))
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.Info, null, tint = t.accentStrong, modifier = Modifier.size(18.dp))
+                            Text(banner, style = MaterialTheme.typography.bodySmall, color = t.text)
+                        }
+                    }
+                }
+
+                if (currentSuite != null) {
+                    items(currentSuite.cards, key = { "prompt_${it.id}" }) { card ->
+                        val enabled = currentSuite.hasAnyLedgerData
+                        val isExpanded = expandedCardId == card.id && enabled
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(t.card)
+                                .padding(14.dp)
+                        ) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (enabled) Modifier.clickable {
+                                            expandedCardId = if (isExpanded) null else card.id
+                                        } else Modifier
+                                    ),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(t.accentSoft),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(card.emoji, fontSize = 18.sp)
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(
+                                        card.title,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = if (enabled) t.text else t.textMuted
+                                    )
+                                    Text(
+                                        card.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = t.textMuted
+                                    )
+                                }
+                                IconButton(
+                                    enabled = enabled,
+                                    onClick = { copyToClipboard(card.title, card.prompt, "${card.title} prompt copied ✓") },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.ContentCopy,
+                                        contentDescription = "Copy ${card.title}",
+                                        tint = if (enabled) t.accentStrong else t.textFaint,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                if (enabled) {
+                                    Icon(
+                                        if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = if (isExpanded) "Collapse" else "Expand",
+                                        tint = t.textMuted,
+                                        modifier = Modifier
+                                            .padding(top = 6.dp)
+                                            .size(20.dp)
+                                    )
+                                }
+                            }
+
+                            AnimatedVisibility(visible = isExpanded) {
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 230.dp)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(t.cardAlt)
+                                            .border(1.dp, t.divider, RoundedCornerShape(16.dp))
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(12.dp)
+                                    ) {
+                                        Text(
+                                            card.prompt,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                lineHeight = 18.sp
+                                            ),
+                                            color = t.text
+                                        )
+                                    }
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Button(
+                                            onClick = { copyToClipboard(card.title, card.prompt, "${card.title} prompt copied ✓") },
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(14.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
+                                        ) {
+                                            Icon(Icons.Rounded.ContentCopy, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Copy Prompt", color = Color.White, maxLines = 1)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, card.prompt)
+                                                }
+                                                runCatching {
+                                                    context.startActivity(Intent.createChooser(sendIntent, "Share prompt to AI app"))
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(14.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.Share, null, tint = t.accentStrong, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Share", color = t.accentStrong, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "ai_footer") {
+                    Text(
+                        "Tally never sends your data online. Prompts are built privately on your phone — copy or share only what you choose.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = t.textFaint,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
+                    Spacer(Modifier.height(12.dp))
+                }
+            }
+        } else if (currentSubScreen == SettingsSubScreen.HOME_CARD) {
             var workHoursStr by remember(settings.hourlyWorthWorkHoursPerMonth) {
                 mutableStateOf(settings.hourlyWorthWorkHoursPerMonth.toString())
             }
@@ -804,7 +1055,7 @@ fun SettingsScreen(
                         val activeRuleCount = rules.count { it.active }
                         SettingsCompactRow(
                             icon = Icons.Rounded.EventRepeat,
-                            title = "Recurring Bills, SIPs & Income",
+                            title = "Recurring Reminders",
                             trailingValue = if (activeRuleCount > 0) "$activeRuleCount active" else "None",
                             onClick = { showRecurringManager = true }
                         )
@@ -829,13 +1080,9 @@ fun SettingsScreen(
                     ) {
                         SettingsCompactRow(
                             icon = Icons.Rounded.AutoAwesome,
-                            title = "30-Day AI Advisor Prompt",
-                            trailingValue = "Preview",
-                            onClick = {
-                                scope.launch {
-                                    aiAdvisorPromptText = vm.repo.buildAiAdvisorPrompt()
-                                }
-                            }
+                            title = "AI Advisor Prompts",
+                            trailingValue = "4 prompts",
+                            onClick = { subScreen = SettingsSubScreen.AI_PROMPTS }
                         )
                         SettingsCompactRow(
                             icon = Icons.Rounded.Verified,
@@ -1387,9 +1634,26 @@ fun SettingsScreen(
                         }
                     }
 
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(t.accentSoft)
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.NotificationsActive, null, tint = t.accentStrong, modifier = Modifier.size(17.dp))
+                        Text(
+                            "Reminder alerts only — Tally notifies you around due dates and never auto-logs transactions or changes your balances.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = t.text
+                        )
+                    }
+
                     if (rules.isEmpty()) {
                         Text(
-                            "No recurring bills, SIPs, or income reminders yet. Tap + Add to schedule exact offline notifications.",
+                            "No recurring reminders yet. Tap + Add to get quiet due-date alerts for bills, SIPs, or salary.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = t.textMuted
                         )
@@ -1417,7 +1681,9 @@ fun SettingsScreen(
                                         color = t.textMuted
                                     )
                                 }
-                                MoneyText(r.amountMinor, style = MaterialTheme.typography.labelLarge, color = t.text)
+                                if (r.amountMinor > 0L) {
+                                    MoneyText(r.amountMinor, style = MaterialTheme.typography.labelLarge, color = t.text)
+                                }
                             }
                         }
                     }
@@ -1521,79 +1787,6 @@ fun SettingsScreen(
                         }
                     }
                 ) { Text("Re-Verify", color = t.accentStrong) }
-            }
-        )
-    }
-
-    aiAdvisorPromptText?.let { prompt ->
-        AlertDialog(
-            onDismissRequest = { aiAdvisorPromptText = null },
-            containerColor = t.card,
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = t.accentStrong,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Text("30-Day AI Advisor Prompt")
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Copy this offline summary and paste it into any AI chat (Gemini, ChatGPT, Claude) for tailored insights on your spending, savings, and funds. Tally never sends your data online.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = t.textMuted
-                    )
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 300.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(t.cardAlt)
-                            .border(1.dp, t.divider, RoundedCornerShape(16.dp))
-                            .verticalScroll(rememberScrollState())
-                            .padding(12.dp)
-                    ) {
-                        Text(
-                            prompt,
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                lineHeight = 18.sp
-                            ),
-                            color = t.text
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        copyToClipboard("Tally Advisor", prompt, "30-day AI prompt copied ✓")
-                        aiAdvisorPromptText = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
-                ) {
-                    Icon(
-                        Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Copy Prompt", color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { aiAdvisorPromptText = null }) {
-                    Text("Close")
-                }
             }
         )
     }
@@ -1741,10 +1934,6 @@ fun SettingsScreen(
     if (showRuleDialog) {
         RecurringRuleDialog(
             initial = editingRule,
-            accounts = accounts,
-            categories = categories,
-            streams = streams,
-            investments = investments,
             onSave = {
                 onEnsureNotificationPermission()
                 vm.saveRecurringRule(it)
@@ -2442,10 +2631,6 @@ private fun CategoryEditorDialog(
 @Composable
 private fun RecurringRuleDialog(
     initial: RecurringRule?,
-    accounts: List<Account>,
-    categories: List<Category>,
-    streams: List<IncomeStream>,
-    investments: List<Investment>,
     onSave: (RecurringRule) -> Unit,
     onDelete: (() -> Unit)?,
     onDismiss: () -> Unit,
@@ -2463,21 +2648,6 @@ private fun RecurringRuleDialog(
         )
     }
     var freq by remember { mutableStateOf(initial?.frequency ?: "MONTHLY") }
-
-    val liquidAccounts = remember(accounts) { accounts.filter { it.kind != AccountKind.CREDIT_CARD } }
-    val validAccounts = if (entryType == EntryType.EXPENSE) accounts else liquidAccounts.ifEmpty { accounts }
-
-    var accId by remember(entryType) {
-        val prev = initial?.accountId
-        mutableStateOf(
-            if (prev != null && validAccounts.any { it.id == prev }) prev
-            else validAccounts.firstOrNull()?.id
-        )
-    }
-    var catId by remember { mutableStateOf(initial?.categoryId ?: categories.firstOrNull()?.id) }
-    var invId by remember { mutableStateOf(initial?.investmentId ?: investments.firstOrNull()?.id) }
-    var streamId by remember { mutableStateOf(initial?.incomeStreamId ?: streams.firstOrNull()?.id) }
-
     var nextEpochDay by remember {
         mutableLongStateOf(initial?.nextEpochDay ?: (Dates.todayEpochDay() + 7L))
     }
@@ -2490,7 +2660,7 @@ private fun RecurringRuleDialog(
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (initial == null) "New Recurring Reminder" else "Edit ${initial.title}",
+                    if (initial == null) "New Reminder" else "Edit ${initial.title}",
                     modifier = Modifier.weight(1f)
                 )
                 if (onDelete != null) ConfirmDeleteButton(onConfirmDelete = onDelete)
@@ -2501,13 +2671,19 @@ private fun RecurringRuleDialog(
                 Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // 1. Type Selector: Bill (Expense) · SIP (Invest) · Income
+                Text(
+                    "Alerts you on the due date · never changes balances",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = t.textMuted
+                )
+
+                // Type Selector: Bill · SIP · Income
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     SelectChip("💸 Bill", entryType == EntryType.EXPENSE) { entryType = EntryType.EXPENSE }
-                    SelectChip("📈 SIP (Invest)", entryType == EntryType.INVEST_BUY) { entryType = EntryType.INVEST_BUY }
+                    SelectChip("📈 SIP", entryType == EntryType.INVEST_BUY) { entryType = EntryType.INVEST_BUY }
                     SelectChip("💰 Income", entryType == EntryType.INCOME) { entryType = EntryType.INCOME }
                 }
 
@@ -2530,13 +2706,13 @@ private fun RecurringRuleDialog(
                 OutlinedTextField(
                     value = amtStr,
                     onValueChange = { amtStr = it.filter { ch -> ch.isDigit() || ch == '.' } },
-                    label = { Text("Amount (${spec.symbol.trim()})") },
+                    label = { Text("Amount, optional (${spec.symbol.trim()})") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // 2. Next Due Date (Calendar Picker) & Frequency
+                // Next Due Date (Calendar Picker) & Frequency
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -2559,82 +2735,33 @@ private fun RecurringRuleDialog(
                         SelectChip(f.lowercase().replaceFirstChar { it.uppercase() }, freq == f) { freq = f }
                     }
                 }
-
-                // 3. Matching Target (Category / Investment / Stream)
-                when (entryType) {
-                    EntryType.EXPENSE -> {
-                        if (categories.isNotEmpty()) {
-                            Text("Category", style = MaterialTheme.typography.labelMedium, color = t.textMuted)
-                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                categories.forEach { c ->
-                                    SelectChip("${c.emoji} ${c.name}", catId == c.id) { catId = c.id }
-                                }
-                            }
-                        }
-                    }
-                    EntryType.INVEST_BUY -> {
-                        Text("Investment Bucket", style = MaterialTheme.typography.labelMedium, color = t.textMuted)
-                        if (investments.isEmpty()) {
-                            Text("Create an Investment on the Vaults tab first so SIPs track into your portfolio.", style = MaterialTheme.typography.bodySmall, color = Palette.warning)
-                        } else {
-                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                investments.forEach { inv ->
-                                    SelectChip("${inv.emoji} ${inv.name}", invId == inv.id) { invId = inv.id }
-                                }
-                            }
-                        }
-                    }
-                    EntryType.INCOME -> {
-                        if (streams.isNotEmpty()) {
-                            Text("Income Stream", style = MaterialTheme.typography.labelMedium, color = t.textMuted)
-                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                streams.forEach { st ->
-                                    SelectChip("${st.emoji} ${st.name}", streamId == st.id) { streamId = st.id }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 4. Account / Card Picker
-                if (validAccounts.isNotEmpty()) {
-                    Text(
-                        if (entryType == EntryType.INCOME) "Deposit To" else "Pay From",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = t.textMuted
-                    )
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        validAccounts.forEach { a ->
-                            SelectChip("${a.emoji} ${a.name}", accId == a.id) { accId = a.id }
-                        }
-                    }
-                }
             }
         },
         confirmButton = {
-            val canSave = (MoneyFormat.parseInputToMinor(amtStr, spec) ?: 0L) > 0L &&
-                (entryType != EntryType.INVEST_BUY || invId != null)
+            val parsedAmt = (MoneyFormat.parseInputToMinor(amtStr, spec) ?: 0L).coerceAtLeast(0L)
+            val canSave = title.trim().isNotBlank() || parsedAmt > 0L
             Button(
                 enabled = canSave,
                 onClick = {
-                    val minor = MoneyFormat.parseInputToMinor(amtStr, spec) ?: return@Button
                     val fallbackTitle = when (entryType) {
-                        EntryType.INVEST_BUY -> "Recurring SIP"
-                        EntryType.INCOME -> "Recurring Income"
-                        else -> "Recurring Bill"
+                        EntryType.INVEST_BUY -> "SIP Reminder"
+                        EntryType.INCOME -> "Income Reminder"
+                        else -> "Bill Reminder"
                     }
                     val cleanTitle = title.trim().ifBlank { fallbackTitle }
                     onSave(
-                        (initial ?: RecurringRule(title = cleanTitle, amountMinor = minor, nextEpochDay = nextEpochDay)).copy(
+                        (initial ?: RecurringRule(title = cleanTitle, amountMinor = parsedAmt, nextEpochDay = nextEpochDay)).copy(
                             title = cleanTitle,
                             entryType = entryType,
-                            amountMinor = minor,
+                            amountMinor = parsedAmt,
                             frequency = freq,
                             nextEpochDay = nextEpochDay,
-                            accountId = accId,
-                            categoryId = if (entryType == EntryType.EXPENSE) catId else null,
-                            investmentId = if (entryType == EntryType.INVEST_BUY) invId else null,
-                            incomeStreamId = if (entryType == EntryType.INCOME) streamId else null,
+                            accountId = null,
+                            targetAccountId = null,
+                            categoryId = null,
+                            investmentId = null,
+                            incomeStreamId = null,
+                            virtualFundId = null,
                         )
                     )
                 },
