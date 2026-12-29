@@ -56,6 +56,10 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
     androidResources {
         // INVARIANT (DO NOT REMOVE — keeps release APK at ~3.53 MB instead of >10 MB):
         // Trim unused East Asian CJK CMap tables (~1.1 MB) while keeping Identity-H/V, glyphlist.txt, AFM & TTF fonts

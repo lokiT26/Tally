@@ -10,3 +10,7 @@ keystore.properties
 *.aab
 temp-*/
 temp-*
+AGENTS.md
+GEMINI.md
+.agents/
+.gemini/
