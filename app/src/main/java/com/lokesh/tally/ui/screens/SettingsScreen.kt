@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
@@ -48,9 +49,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -155,6 +160,10 @@ fun SettingsScreen(
     var showExportPickerDialog by remember { mutableStateOf(false) }
     var showLedgerDetailsDialog by remember { mutableStateOf(false) }
     var ledgerLastCheckedNote by remember { mutableStateOf("Verified just now") }
+    var showContactDialog by remember { mutableStateOf(false) }
+    val pkgVersion = remember {
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "1.0.0"
+    }
 
     var batteryUnrestricted by remember {
         mutableStateOf(
@@ -1438,22 +1447,70 @@ fun SettingsScreen(
                         }
                     }
 
+                    val footerTextColor = t.textMuted.copy(alpha = 0.80f)
+                    val separatorDotColor = t.accentStrong.copy(alpha = if (t.dark) 0.90f else 0.82f)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 16.dp, bottom = 8.dp),
+                            .padding(top = 18.dp, bottom = 8.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Tally 1.0", style = MaterialTheme.typography.labelSmall, color = t.textFaint)
-                        Text("  •  ", style = MaterialTheme.typography.labelSmall, color = t.accentStrong)
-                        Text("100% offline", style = MaterialTheme.typography.labelSmall, color = t.textFaint)
-                        Text("  •  ", style = MaterialTheme.typography.labelSmall, color = t.accentStrong)
-                        Text("Zero internet", style = MaterialTheme.typography.labelSmall, color = t.textFaint)
+                        Text(
+                            "Tally $pkgVersion",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = footerTextColor
+                        )
+                        Box(
+                            Modifier
+                                .padding(horizontal = 8.dp)
+                                .size(3.5.dp)
+                                .clip(CircleShape)
+                                .background(separatorDotColor)
+                        )
+                        Text(
+                            "100% offline",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = footerTextColor
+                        )
+                        Box(
+                            Modifier
+                                .padding(horizontal = 8.dp)
+                                .size(3.5.dp)
+                                .clip(CircleShape)
+                                .background(separatorDotColor)
+                        )
+                        Text(
+                            text = "Contact & feedback",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = footerTextColor,
+                            modifier = Modifier
+                                .clickable { showContactDialog = true }
+                                .padding(bottom = 3.dp)
+                                .drawBehind {
+                                    val y = size.height + 1.5.dp.toPx()
+                                    drawLine(
+                                        color = footerTextColor.copy(alpha = 0.72f),
+                                        start = Offset(1.dp.toPx(), y),
+                                        end = Offset(size.width - 1.dp.toPx(), y),
+                                        strokeWidth = 1.5.dp.toPx(),
+                                        cap = StrokeCap.Round,
+                                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(0.3.dp.toPx(), 3.6.dp.toPx()), 0f)
+                                    )
+                                }
+                        )
                     }
                 }
             }
         }
+    }
+
+    if (showContactDialog) {
+        ContactFeedbackDialog(
+            pkgVersion = pkgVersion,
+            onShowMessage = onShowMessage,
+            onDismiss = { showContactDialog = false }
+        )
     }
 
     if (showExportPickerDialog) {
@@ -2794,5 +2851,148 @@ private fun RecurringRuleDialog(
         ) {
             DatePicker(state = pickerState)
         }
+    }
+}
+
+@Composable
+private fun ContactFeedbackDialog(
+    pkgVersion: String,
+    onShowMessage: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val t = tally
+    val ctx = LocalContext.current
+    val deviceInfo = remember(pkgVersion) {
+        "Tally $pkgVersion · Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}"
+    }
+    fun openUrl(url: String) {
+        runCatching {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            onShowMessage("Couldn't open browser")
+        }
+    }
+
+    val bugColor = if (t.dark) Color(0xFFFF6B6B) else Color(0xFFE5484D)
+    val ideaColor = if (t.dark) Color(0xFFFFA94D) else Color(0xFFE67700)
+    val starColor = if (t.dark) Color(0xFFFFD43B) else Color(0xFFD99B00)
+    val releaseColor = if (t.dark) Color(0xFF3DD68C) else Color(0xFF189A5E)
+    val shareColor = if (t.dark) Color(0xFF66A8FF) else Color(0xFF1C7ED6)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = t.card,
+        shape = RoundedCornerShape(28.dp),
+        title = {
+            Column {
+                Text("Contact & feedback", style = MaterialTheme.typography.titleLarge, color = t.text)
+                Spacer(Modifier.height(2.dp))
+                Text("Tally v$pkgVersion · 100% offline", style = MaterialTheme.typography.labelSmall, color = t.accentStrong)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ContactOptionRow(
+                    icon = Icons.Rounded.BugReport,
+                    iconColor = bugColor,
+                    title = "Report a bug",
+                    subtitle = "Found something broken or unexpected?"
+                ) {
+                    onDismiss()
+                    val encDevice = Uri.encode(deviceInfo)
+                    openUrl("https://github.com/lokiT26/Tally/issues/new?template=bug.yml&title=%5BBug%5D+&device=$encDevice")
+                }
+                ContactOptionRow(
+                    icon = Icons.Rounded.Lightbulb,
+                    iconColor = ideaColor,
+                    title = "Suggest an idea",
+                    subtitle = "Share a feature request or feedback"
+                ) {
+                    onDismiss()
+                    openUrl("https://github.com/lokiT26/Tally/issues/new?template=idea.yml&title=%5BIdea%5D+")
+                }
+                ContactOptionRow(
+                    icon = Icons.Rounded.Star,
+                    iconColor = starColor,
+                    title = "Star Tally on GitHub",
+                    subtitle = "Help others discover Tally"
+                ) {
+                    onDismiss()
+                    openUrl("https://github.com/lokiT26/Tally")
+                }
+                ContactOptionRow(
+                    icon = Icons.Rounded.NewReleases,
+                    iconColor = releaseColor,
+                    title = "Releases & updates",
+                    subtitle = "Current: v$pkgVersion · Check latest APK"
+                ) {
+                    onDismiss()
+                    openUrl("https://github.com/lokiT26/Tally/releases/latest")
+                }
+                ContactOptionRow(
+                    icon = Icons.Rounded.Share,
+                    iconColor = shareColor,
+                    title = "Share Tally",
+                    subtitle = "Send download link to a friend"
+                ) {
+                    onDismiss()
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(
+                            Intent.EXTRA_TEXT,
+                            "Check out Tally — a calm, minimal, 100% offline Personal Finance app for Android: https://github.com/lokiT26/Tally"
+                        )
+                    }
+                    runCatching { ctx.startActivity(Intent.createChooser(shareIntent, "Share Tally")) }
+                        .onFailure { onShowMessage("Couldn't open share menu") }
+                }
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "Note: A GitHub account is required to submit issues, ideas, or star the repo (downloading updates from Releases does not require an account).",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = t.textMuted,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+private fun ContactOptionRow(
+    icon: ImageVector,
+    iconColor: Color,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    val t = tally
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(t.cardAlt)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(iconColor.copy(alpha = if (t.dark) 0.18f else 0.13f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, null, tint = iconColor, modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = t.text)
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = t.textMuted)
+        }
+        Icon(Icons.Rounded.ChevronRight, null, tint = t.textFaint, modifier = Modifier.size(18.dp))
     }
 }
