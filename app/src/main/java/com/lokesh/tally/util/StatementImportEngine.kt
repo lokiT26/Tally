@@ -622,6 +622,10 @@ object StatementImportEngine {
 
         val activeInvIds = activeInvestments.map { it.id }.toSet()
         val activeLoanIds = activeLoans.map { it.id }.toSet()
+        val memoryIndex = IndianSmsEngine.buildCounterpartyMemoryIndex(pastEntriesNewestFirst)
+        val activeTripExpenses = if (activeTimeline != null) {
+            pastEntriesNewestFirst.filter { it.timelineId == activeTimeline.id && it.type == EntryType.EXPENSE }
+        } else emptyList()
 
         // 2-Pass classification: classify all debit / non-credit rows FIRST so credit refund rows
         // can inherit the exact resolved Category of matching debits in the same PDF statement.
@@ -753,6 +757,7 @@ object StatementImportEngine {
                                         rawBody = narr.classificationProbe,
                                         categories = activeCategories,
                                         pastEntries = pastEntriesNewestFirst,
+                                        memoryIndex = memoryIndex,
                                     )
                             }
                         }
@@ -802,6 +807,7 @@ object StatementImportEngine {
                                 priorMatch = priorMatch,
                                 activeCategories = activeCategories,
                                 pastEntries = pastEntriesNewestFirst,
+                                memoryIndex = memoryIndex,
                             )
                         } else {
                             // 5b. Earned Income
@@ -835,16 +841,13 @@ object StatementImportEngine {
                     detectedType == EntryType.EXPENSE &&
                         TimelineCalculator.isEpochDayInActiveWindow(activeTimeline, row.epochDay) -> activeTimeline.id
                     isRefundIncome -> {
-                        val tripExpenses = pastEntriesNewestFirst.filter {
-                            it.timelineId == activeTimeline.id && it.type == EntryType.EXPENSE
-                        }
                         if (TimelineCalculator.doesRefundMatchTripPayment(
                                 refundAmountMinor = row.amountMinor,
                                 refundTitle = suggestedTitle,
                                 refundMerchant = narr.cleanCounterparty,
                                 refundRawSms = narr.classificationProbe,
                                 refundAccountId = statementAccId,
-                                tripExpenses = tripExpenses,
+                                tripExpenses = activeTripExpenses,
                             )
                         ) activeTimeline.id else null
                     }
@@ -944,13 +947,19 @@ object StatementImportEngine {
     ): List<PreparedStatementRow> {
         if (rows.isEmpty() || existingEntries.isEmpty()) return rows
 
-        val entryRefsMap = existingEntries.associate { e ->
+        val minRowDay = rows.minOf { it.rawRow.epochDay } - 5L
+        val maxRowDay = rows.maxOf { it.rawRow.epochDay } + 5L
+        val windowedEntries = existingEntries.filter { it.epochDay in minRowDay..maxRowDay }
+        if (windowedEntries.isEmpty()) return rows
+
+        val entriesByAmount = windowedEntries.groupBy { it.amountMinor }
+        val entryRefsMap = windowedEntries.associate { e ->
             e.id to extractAllNormalizedRefs(e)
         }
-        val entryPrimaryRefMap = existingEntries.associate { e ->
+        val entryPrimaryRefMap = windowedEntries.associate { e ->
             e.id to TallyRepository.normalizeReferenceForPairing(e.referenceId)
         }
-        val entryLegsMap = existingEntries.associate { e ->
+        val entryLegsMap = windowedEntries.associate { e ->
             e.id to TallyRepository.entryDirectionLegs(e.type, e.accountId, e.targetAccountId)
         }
 
@@ -962,9 +971,9 @@ object StatementImportEngine {
             val rCredit = row.rawRow.isCredit
             val rDay = row.rawRow.epochDay
             val rNormRef = TallyRepository.normalizeReferenceForPairing(row.referenceId)
+            val amtCandidates = entriesByAmount[rAmt] ?: continue
 
-            for (e in existingEntries) {
-                if (e.amountMinor != rAmt) continue
+            for (e in amtCandidates) {
                 val dayDiff = abs(rDay - e.epochDay)
                 if (dayDiff > 5L) continue
 
@@ -1339,17 +1348,31 @@ object StatementImportEngine {
             .filter { it.length >= 3 }
             .toSet()
 
-    private fun namesMatchSelf(counterpartyRaw: String, accountHolderName: String, userName: String): Boolean {
+    internal fun namesMatchSelf(counterpartyRaw: String, accountHolderName: String, userName: String): Boolean {
         val partyTokens = cleanNameTokens(counterpartyRaw)
         if (partyTokens.isEmpty()) return false
-        val holderCandidates = listOf(accountHolderName, userName).filter { it.isNotBlank() }
-        for (candidate in holderCandidates) {
-            val userTokens = cleanNameTokens(candidate)
-            if (userTokens.isEmpty()) continue
+        val holderTokens = cleanNameTokens(accountHolderName)
+        val userProfileTokens = cleanNameTokens(userName)
+        val hasMultiTokenHolder = holderTokens.size >= 2
+        val candidateTokenLists = buildList {
+            if (holderTokens.isNotEmpty()) add(holderTokens)
+            // Never fall back to a 1-token profile userName when the statement holder name already has 2+ tokens.
+            if (userProfileTokens.isNotEmpty() && (!hasMultiTokenHolder || userProfileTokens.size >= 2)) {
+                add(userProfileTokens)
+            }
+        }
+        val partyFirst = partyTokens.first()
+        for (userTokens in candidateTokenLists) {
             val userFirst = userTokens.first()
-            val partyFirst = partyTokens.first()
+            if (userTokens.size == 1 && partyTokens.size == 1) {
+                if (holderTokens.isEmpty() && userFirst.length >= 4 && partyFirst == userFirst) {
+                    return true
+                }
+                continue
+            }
+            // Require 2+ tokens on both sides so a 1-token userName never matches "LOKESH MEDICALS" or "LOKESH SHARMA".
+            if (userTokens.size < 2 || partyTokens.size < 2) continue
             if (userFirst.length >= 4 && partyFirst == userFirst) {
-                if (userTokens.size == 1 || partyTokens.size == 1) return true
                 val userLast = userTokens.last()
                 val partyLast = partyTokens.last()
                 if (partyLast == userLast ||
@@ -1361,9 +1384,7 @@ object StatementImportEngine {
                 }
                 if (partyTokens.containsAll(userTokens) || userTokens.containsAll(partyTokens)) return true
             }
-            if (partyTokens.size >= 2 && userTokens.size >= 2 &&
-                partyTokens.first() == userTokens.first() && partyTokens.last() == userTokens.last()
-            ) {
+            if (partyTokens.first() == userTokens.first() && partyTokens.last() == userTokens.last()) {
                 return true
             }
         }
@@ -1550,6 +1571,7 @@ object StatementImportEngine {
         priorMatch: PriorRefundDebitMatch,
         activeCategories: List<Category>,
         pastEntries: List<LedgerEntry>,
+        memoryIndex: IndianSmsEngine.CounterpartyMemoryIndex? = null,
     ): Long? {
         if (activeCategories.isEmpty()) return null
         val activeIds = activeCategories.map { it.id }.toSet()
@@ -1589,6 +1611,7 @@ object StatementImportEngine {
             rawBody = narr.classificationProbe,
             categories = activeCategories,
             pastEntries = pastEntries,
+            memoryIndex = memoryIndex,
         )
     }
 

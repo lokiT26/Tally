@@ -117,41 +117,33 @@ object MoneyFormat {
         return s.trimEnd('0').trimEnd('.')
     }
 
+    private const val MAX_SAFE_MINOR = 99_999_999_999_99L
+
     fun groupDigits(nonNegativeValue: Long, style: GroupingStyle): String {
         val raw = nonNegativeValue.toString()
-        if (raw.length <= 3) return raw
-        val sb = StringBuilder(raw.length + raw.length / 2)
-        val lastThree = raw.substring(raw.length - 3)
-        val head = raw.substring(0, raw.length - 3)
-        when (style) {
-            GroupingStyle.INDIAN -> {
-                var i = head.length
-                val chunks = ArrayList<String>((head.length + 1) / 2)
-                while (i > 0) {
-                    val start = (i - 2).coerceAtLeast(0)
-                    chunks.add(head.substring(start, i))
-                    i = start
-                }
-                for (idx in chunks.indices.reversed()) {
-                    sb.append(chunks[idx]).append(',')
-                }
-                sb.append(lastThree)
-            }
-            GroupingStyle.INTERNATIONAL -> {
-                var i = head.length
-                val chunks = ArrayList<String>((head.length + 2) / 3)
-                while (i > 0) {
-                    val start = (i - 3).coerceAtLeast(0)
-                    chunks.add(head.substring(start, i))
-                    i = start
-                }
-                for (idx in chunks.indices.reversed()) {
-                    sb.append(chunks[idx]).append(',')
-                }
-                sb.append(lastThree)
-            }
+        val len = raw.length
+        if (len <= 3) return raw
+        val out = CharArray(32)
+        var outPos = out.size
+        // Copy last 3 digits
+        var i = len - 1
+        repeat(3) {
+            out[--outPos] = raw[i--]
         }
-        return sb.toString()
+        val groupSize = when (style) {
+            GroupingStyle.INDIAN -> 2
+            GroupingStyle.INTERNATIONAL -> 3
+        }
+        var countInGroup = 0
+        while (i >= 0) {
+            if (countInGroup == 0) {
+                out[--outPos] = ','
+            }
+            out[--outPos] = raw[i--]
+            countInGroup++
+            if (countInGroup == groupSize) countInGroup = 0
+        }
+        return String(out, outPos, out.size - outPos)
     }
 
     /**
@@ -188,7 +180,7 @@ object MoneyFormat {
         }
     }
 
-    /** Parses plain major-unit string ("1,85,000.50" or "1499") into minor units. */
+    /** Parses plain major-unit string ("1,85,000.50" or "1499") into exact minor units using pure Long math. */
     fun parseInputToMinor(raw: String, spec: CurrencySpec = CurrencySpec.INR): Long? {
         val cleaned = raw.replace(",", "")
             .replace(spec.symbol, "")
@@ -196,9 +188,60 @@ object MoneyFormat {
             .replace("$", "")
             .trim()
         if (cleaned.isEmpty()) return null
-        val d = cleaned.toDoubleOrNull() ?: return null
-        if (d.isNaN() || d.isInfinite()) return null
-        return (d * spec.scaleFactor.toDouble()).roundToLong()
+
+        var idx = 0
+        var negative = false
+        when (cleaned[0]) {
+            '-' -> {
+                negative = true
+                idx = 1
+            }
+            '+' -> idx = 1
+        }
+        if (idx >= cleaned.length) return null
+
+        val minorDigits = spec.minorDigits.coerceAtLeast(0)
+        val scale = spec.scaleFactor.coerceAtLeast(1L)
+        var intPart = 0L
+        var fracPart = 0L
+        var fracCount = 0
+        var roundUp = false
+        var seenDot = false
+        var seenDigit = false
+
+        while (idx < cleaned.length) {
+            val ch = cleaned[idx++]
+            if (ch == '.') {
+                if (seenDot) return null
+                seenDot = true
+                continue
+            }
+            if (ch !in '0'..'9') return null
+            val digit = (ch - '0').toLong()
+            seenDigit = true
+            if (!seenDot) {
+                if (intPart > (MAX_SAFE_MINOR - digit) / 10L) return null
+                intPart = intPart * 10L + digit
+            } else if (fracCount < minorDigits) {
+                fracPart = fracPart * 10L + digit
+                fracCount++
+            } else if (fracCount == minorDigits) {
+                if (digit >= 5L) roundUp = true
+                fracCount++
+            }
+        }
+        if (!seenDigit) return null
+
+        if (intPart > MAX_SAFE_MINOR / scale) return null
+        val scaledInt = intPart * scale
+        var scaledFrac = fracPart
+        repeat((minorDigits - fracCount).coerceAtLeast(0)) {
+            scaledFrac *= 10L
+        }
+        if (roundUp) scaledFrac += 1L
+        if (scaledInt > MAX_SAFE_MINOR - scaledFrac) return null
+        val total = scaledInt + scaledFrac
+        return if (negative) -total else total
     }
 
     /**

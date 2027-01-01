@@ -65,12 +65,12 @@ object HourlyWorth {
         if (hours < 0.05) return "<0.1 hrs"
 
         val roundedTenths = (hours * 10.0).roundToLong()
-        return if (roundedTenths % 10L == 0L) {
-            val whole = roundedTenths / 10L
+        val whole = roundedTenths / 10L
+        val rem = roundedTenths % 10L
+        return if (rem == 0L) {
             if (whole == 1L) "1 hr" else "$whole hrs"
         } else {
-            val formatted = String.format(Locale.US, "%.1f", roundedTenths / 10.0)
-            if (roundedTenths == 10L) "1 hr" else "$formatted hrs"
+            "$whole.$rem hrs"
         }
     }
 

@@ -8,11 +8,15 @@ import com.lokesh.tally.util.AiPromptSuite
 import com.lokesh.tally.util.AiPromptWindow
 import com.lokesh.tally.util.CurrencySpec
 import com.lokesh.tally.util.Dates
+import com.lokesh.tally.util.EntryDraftValidator
 import com.lokesh.tally.util.IndianSmsEngine
 import com.lokesh.tally.util.MoneyFormat
 import com.lokesh.tally.util.ReceiptStorage
 import com.lokesh.tally.util.TimelineCalculator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -53,6 +57,7 @@ class TallyRepository private constructor(val appContext: Context) {
     val db: TallyDatabase = TallyDatabase.getInstance(appContext)
     val dao: TallyDao = db.dao()
     val settings: SettingsStore = SettingsStore(appContext)
+    private val smsInboxSyncMutex = Mutex()
 
     val currencies = dao.observeCurrencies()
     val accounts = dao.observeAccounts()
@@ -227,12 +232,15 @@ class TallyRepository private constructor(val appContext: Context) {
         )
 
         private val numericUpiRrnRegex = Regex("""^\d{10,14}$""")
+        private val refRailPrefixRegex = Regex("""^(?:UPI|IMPS|NEFT|RTGS)[-:/_]*""")
+        private val selfWordRegex = Regex("""\bself\b""")
+        private val whitespaceSplitRegex = Regex("""\s+""")
 
         internal fun normalizeReferenceForPairing(ref: String): String {
             if (ref.isBlank()) return ""
             return ref.trim()
                 .uppercase(Locale.ENGLISH)
-                .replace(Regex("""^(?:UPI|IMPS|NEFT|RTGS)[-:/_]*"""), "")
+                .replace(refRailPrefixRegex, "")
                 .trimStart('0')
         }
 
@@ -250,6 +258,18 @@ class TallyRepository private constructor(val appContext: Context) {
                 )
             }
 
+        internal fun sharesCompatibleDirectionLeg(
+            legsA: List<Pair<Boolean, Long?>>,
+            legsB: List<Pair<Boolean, Long?>>,
+        ): Boolean = legsA.any { (aCredit, aAcc) ->
+            legsB.any { (bCredit, bAcc) ->
+                aCredit == bCredit && (aAcc == null || bAcc == null || aAcc == bAcc)
+            }
+        }
+
+        internal fun resolvePreReconcileLoanPaidMonths(loan: EmiLoan, existingInDb: EmiLoan?): Int =
+            existingInDb?.paidMonths ?: loan.initialPaidMonths.coerceIn(0, loan.totalMonths.coerceAtLeast(1))
+
         /**
          * 1-to-1, RRN-aware, direction-aware, and account-aware duplicate warning matcher for SMS Review.
          *
@@ -263,39 +283,56 @@ class TallyRepository private constructor(val appContext: Context) {
             existingEntries: List<LedgerEntry>,
             baseCurrencyCode: String = "INR",
         ): Map<Long, String> {
-            val consumedEntryIds = mutableSetOf<Long>()
-            val warnings = mutableMapOf<Long, String>()
+            if (pendingItems.isEmpty() || existingEntries.isEmpty()) return emptyMap()
+            val entriesByDayAmt = existingEntries.groupBy { it.epochDay to it.amountMinor }
 
-            for (item in pendingItems) {
+            data class DupCandidate(
+                val pendingIdx: Int,
+                val pendingId: Long,
+                val entryId: Long,
+                val entryTitle: String,
+                val priority: Int,
+            )
+
+            val candidates = ArrayList<DupCandidate>()
+            for (idx in pendingItems.indices) {
+                val item = pendingItems[idx]
                 if (item.requiresManualCurrencyConversion(baseCurrencyCode)) continue
+                val bucket = entriesByDayAmt[item.epochDay to item.amountMinor] ?: continue
                 val itemNormRef = normalizeReferenceForPairing(item.referenceId)
                 val itemLegs = entryDirectionLegs(item.detectedType, item.matchedAccountId, item.matchedTargetAccountId)
 
-                val candidates = existingEntries.filter { e ->
-                    if (e.id in consumedEntryIds) return@filter false
-                    if (e.epochDay != item.epochDay || e.amountMinor != item.amountMinor) return@filter false
-
+                for (e in bucket) {
                     val eNormRef = normalizeReferenceForPairing(e.referenceId)
                     if (itemNormRef.isNotBlank() && eNormRef.isNotBlank() && itemNormRef != eNormRef) {
-                        return@filter false
+                        continue
                     }
-
                     val eLegs = entryDirectionLegs(e.type, e.accountId, e.targetAccountId)
-                    itemLegs.any { (iCredit, iAcc) ->
-                        eLegs.any { (eCredit, eAcc) ->
-                            iCredit == eCredit && (iAcc == null || eAcc == null || iAcc == eAcc)
-                        }
-                    }
+                    if (!sharesCompatibleDirectionLeg(itemLegs, eLegs)) continue
+                    val exactRef = itemNormRef.isNotBlank() && itemNormRef == eNormRef
+                    candidates.add(
+                        DupCandidate(
+                            pendingIdx = idx,
+                            pendingId = item.id,
+                            entryId = e.id,
+                            entryTitle = e.title,
+                            priority = if (exactRef) 1 else 2,
+                        )
+                    )
                 }
+            }
 
-                val match = candidates.firstOrNull { e ->
-                    itemNormRef.isNotBlank() && normalizeReferenceForPairing(e.referenceId) == itemNormRef
-                } ?: candidates.firstOrNull()
+            if (candidates.isEmpty()) return emptyMap()
+            candidates.sortWith(compareBy<DupCandidate> { it.priority }.thenBy { it.pendingIdx }.thenBy { it.entryId })
 
-                if (match != null) {
-                    warnings[item.id] = match.title
-                    consumedEntryIds.add(match.id)
-                }
+            val consumedPendingIds = HashSet<Long>()
+            val consumedEntryIds = HashSet<Long>()
+            val warnings = HashMap<Long, String>()
+            for (c in candidates) {
+                if (c.pendingId in consumedPendingIds || c.entryId in consumedEntryIds) continue
+                warnings[c.pendingId] = c.entryTitle
+                consumedPendingIds.add(c.pendingId)
+                consumedEntryIds.add(c.entryId)
             }
             return warnings
         }
@@ -335,8 +372,8 @@ class TallyRepository private constructor(val appContext: Context) {
             userName: String,
         ): Boolean {
             val combined = "${existing.merchant} ${existing.rawBody} ${incoming.merchant} ${incoming.rawBody}".lowercase(Locale.ENGLISH)
-            if (Regex("""\bself\b""").containsMatchIn(combined)) return true
-            val firstToken = userName.trim().split(Regex("""\s+""")).firstOrNull()?.lowercase(Locale.ENGLISH).orEmpty()
+            if (selfWordRegex.containsMatchIn(combined)) return true
+            val firstToken = userName.trim().split(whitespaceSplitRegex).firstOrNull()?.lowercase(Locale.ENGLISH).orEmpty()
             return firstToken.length >= 3 && combined.contains(firstToken)
         }
 
@@ -1298,6 +1335,9 @@ class TallyRepository private constructor(val appContext: Context) {
             searchableText = buildSearchableText(entry, cleanItems),
             isSample = false,
         )
+        if (!EntryDraftValidator.isCommittedEntryStructurallyValid(prepared)) {
+            return@withContext -1L
+        }
         val savedEntryId = db.withTransaction {
             val id = if (prepared.id == 0L) {
                 dao.insertEntry(prepared)
@@ -1389,13 +1429,9 @@ class TallyRepository private constructor(val appContext: Context) {
                 clean.id
             }
             if (clean.last4Digits.length >= 3) {
-                if (clean.kind == AccountKind.CREDIT_CARD) {
-                    dao.assignAccountToUnmatchedPendingSms(clean.last4Digits, savedId)
-                    dao.assignTargetAccountToUnmatchedPendingSms(clean.last4Digits, savedId)
-                } else {
-                    dao.assignAccountToUnmatchedPendingSms(clean.last4Digits, savedId)
-                    dao.assignTargetAccountToUnmatchedPendingSms(clean.last4Digits, savedId)
-                }
+                val isCard = clean.kind == AccountKind.CREDIT_CARD
+                dao.assignAccountToUnmatchedPendingSms(clean.last4Digits, savedId, isCard)
+                dao.assignTargetAccountToUnmatchedPendingSms(clean.last4Digits, savedId, isCard)
             }
             reconcileAllBalancesInternal()
             savedId
@@ -1472,10 +1508,12 @@ class TallyRepository private constructor(val appContext: Context) {
         cardName: String,
         epochDay: Long = Dates.todayEpochDay(),
     ): Long {
+        val code = settings.current().currencyCode
         return saveEntry(
             LedgerEntry(
                 type = EntryType.CARD_BILL_PAYMENT,
                 amountMinor = amountMinor,
+                currencyCode = code,
                 title = "$cardName Bill Payment",
                 epochDay = epochDay,
                 timeMinutes = Dates.nowMinutes(),
@@ -1528,6 +1566,7 @@ class TallyRepository private constructor(val appContext: Context) {
     ): Long? = withContext(Dispatchers.IO) {
         val valid = selections.filter { it.amountMinor > 0L && fundsById.containsKey(it.fundId) }
         if (valid.isEmpty()) return@withContext null
+        val code = settings.current().currencyCode
 
         db.withTransaction {
             val summaryTitle = if (valid.size == 1) {
@@ -1547,6 +1586,7 @@ class TallyRepository private constructor(val appContext: Context) {
                 val entry = LedgerEntry(
                     type = EntryType.FUND_ALLOCATION,
                     amountMinor = sel.amountMinor,
+                    currencyCode = code,
                     baseAmountMinor = sel.amountMinor,
                     title = "${sel.percent}% Split → ${fund.name}",
                     note = "From ${sel.incomeTitle}",
@@ -1719,10 +1759,12 @@ class TallyRepository private constructor(val appContext: Context) {
     ): Long {
         val type = if (theyPayYou) EntryType.IOU_SETTLE_IN else EntryType.IOU_SETTLE_OUT
         val title = if (theyPayYou) "Settled by ${person.name}" else "Repaid ${person.name}"
+        val code = settings.current().currencyCode
         return saveEntry(
             LedgerEntry(
                 type = type,
                 amountMinor = amountMinor,
+                currencyCode = code,
                 title = title,
                 merchantOrPerson = "",
                 epochDay = epochDay,
@@ -1735,18 +1777,12 @@ class TallyRepository private constructor(val appContext: Context) {
 
     suspend fun saveEmiLoan(loan: EmiLoan): Long = withContext(Dispatchers.IO) {
         db.withTransaction {
-            val existingEmiCount = if (loan.id == 0L) {
-                0
-            } else {
-                dao.getAllEntriesChronological().count {
-                    it.type == EntryType.LOAN_EMI_PAYMENT && it.emiLoanId == loan.id
-                }
-            }
-            val syncedPaid = (loan.initialPaidMonths + existingEmiCount).coerceIn(0, loan.totalMonths.coerceAtLeast(1))
+            val prev = if (loan.id == 0L) null else dao.getEmiLoan(loan.id)
+            val preReconcilePaid = resolvePreReconcileLoanPaidMonths(loan, prev)
             val clean = loan.copy(
                 linkedCardAccountId = loan.linkedCardAccountId?.takeIf { it > 0L },
                 categoryId = loan.categoryId?.takeIf { it > 0L },
-                paidMonths = syncedPaid,
+                paidMonths = preReconcilePaid,
                 isSample = false,
             )
             val id = if (clean.id == 0L) dao.insertEmiLoan(clean) else {
@@ -1796,10 +1832,12 @@ class TallyRepository private constructor(val appContext: Context) {
         epochDay: Long = Dates.todayEpochDay(),
     ): Long = withContext(Dispatchers.IO) {
         val nextInstallmentNum = (loan.paidMonths + 1).coerceAtMost(loan.totalMonths)
+        val code = settings.current().currencyCode
         val entryId = saveEntry(
             LedgerEntry(
                 type = EntryType.LOAN_EMI_PAYMENT,
                 amountMinor = loan.monthlyInstallmentMinor,
+                currencyCode = code,
                 title = "${loan.title} (EMI $nextInstallmentNum/${loan.totalMonths})",
                 epochDay = epochDay,
                 timeMinutes = Dates.nowMinutes(),
@@ -2865,11 +2903,12 @@ class TallyRepository private constructor(val appContext: Context) {
         sb.append("Date,Time,Type,Title,Where_Or_Person,Amount,Currency,Account,Target_Account,Category,Income_Stream,Fund,Investment,Person_Split,Recoverable_Split,Pinned_Warranty,Worth_It,Reference_ID,Line_Items,Notes,Trip_Timeline\n")
 
         for (e in dao.getAllEntriesChronological().asReversed()) {
+            val rowSpec = if (e.currencyCode == spec.code) spec else CurrencySpec.byCode(e.currencyCode)
             val dateIso = java.time.LocalDate.ofEpochDay(e.epochDay).toString()
             val timeStr = e.timeMinutes?.let { Dates.formatTime(it) }.orEmpty()
-            val majorStr = String.format(Locale.US, "%.${spec.minorDigits}f", e.amountMinor.toDouble() / spec.scaleFactor.toDouble())
+            val majorStr = String.format(Locale.US, "%.${rowSpec.minorDigits}f", e.amountMinor.toDouble() / rowSpec.scaleFactor.toDouble())
             val splitStr = if (e.splitRecoverableMinor > 0L) {
-                String.format(Locale.US, "%.${spec.minorDigits}f", e.splitRecoverableMinor.toDouble() / spec.scaleFactor.toDouble())
+                String.format(Locale.US, "%.${rowSpec.minorDigits}f", e.splitRecoverableMinor.toDouble() / rowSpec.scaleFactor.toDouble())
             } else ""
             val worthLabel = when (e.worthItTag) {
                 WorthItTag.WORTH_IT -> "Worth it"
@@ -2877,12 +2916,12 @@ class TallyRepository private constructor(val appContext: Context) {
                 else -> ""
             }
             val itemsJoined = itemsByEntry[e.id]?.joinToString(" | ") {
-                "${it.title} (${MoneyFormat.format(it.amountMinor, spec)})"
+                "${it.title} (${MoneyFormat.format(it.amountMinor, rowSpec)})"
             }.orEmpty()
             val entrySplits = splitsByEntry[e.id].orEmpty()
             val personSplitCol = when {
                 entrySplits.size >= 2 -> entrySplits.joinToString(" | ") { sp ->
-                    "${personMap[sp.personId]?.name ?: "Friend"} (${MoneyFormat.format(sp.amountMinor, spec)})"
+                    "${personMap[sp.personId]?.name ?: "Friend"} (${MoneyFormat.format(sp.amountMinor, rowSpec)})"
                 }
                 entrySplits.size == 1 -> personMap[entrySplits[0].personId]?.name.orEmpty()
                 else -> personMap[e.personId]?.name.orEmpty()
@@ -2941,7 +2980,9 @@ class TallyRepository private constructor(val appContext: Context) {
             mutedSenderCores = s.smsMutedSenders,
         ) ?: return@withContext false
 
-        stageParsedSmsInternal(parsed, s)
+        smsInboxSyncMutex.withLock {
+            stageParsedSmsBatchInternal(listOf(parsed), s) > 0
+        }
     }
 
     /**
@@ -2950,69 +2991,85 @@ class TallyRepository private constructor(val appContext: Context) {
      * or Tally was not in memory, while NEVER reading pre-permission historical SMS).
      */
     suspend fun syncFutureSmsFromSystemInbox(): Int = withContext(Dispatchers.IO) {
-        val s = settings.current()
-        if (!s.smsTrackingEnabled || s.smsEnabledAnchorMillis <= 0L) return@withContext 0
-        val hasPerm = androidx.core.content.ContextCompat.checkSelfPermission(
-            appContext,
-            android.Manifest.permission.READ_SMS
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (!hasPerm) return@withContext 0
+        smsInboxSyncMutex.withLock {
+            val s = settings.current()
+            if (!s.smsTrackingEnabled || s.smsEnabledAnchorMillis <= 0L) return@withLock 0
+            val hasPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                appContext,
+                android.Manifest.permission.READ_SMS
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!hasPerm) return@withLock 0
 
-        // Allow 2-minute overlap for out-of-order inbox writes, strictly floored at smsEnabledAnchorMillis!
-        val minTimestamp = maxOf(s.smsEnabledAnchorMillis, s.smsLastScannedMillis - 120_000L)
-        var maxSeenTimestamp = s.smsLastScannedMillis
-        var stagedCount = 0
+            // Allow 2-minute overlap for out-of-order inbox writes, strictly floored at smsEnabledAnchorMillis!
+            val minTimestamp = maxOf(s.smsEnabledAnchorMillis, s.smsLastScannedMillis - 120_000L)
+            var maxSeenTimestamp = s.smsLastScannedMillis
+            val parsedCandidates = ArrayList<com.lokesh.tally.util.ParsedIndianSms>()
 
-        runCatching {
-            appContext.contentResolver.query(
-                android.provider.Telephony.Sms.Inbox.CONTENT_URI,
-                arrayOf(
-                    android.provider.Telephony.Sms.ADDRESS,
-                    android.provider.Telephony.Sms.BODY,
-                    android.provider.Telephony.Sms.DATE,
-                ),
-                "${android.provider.Telephony.Sms.DATE} >= ?",
-                arrayOf(minTimestamp.toString()),
-                "${android.provider.Telephony.Sms.DATE} ASC"
-            )?.use { cursor ->
-                val addrIdx = cursor.getColumnIndex(android.provider.Telephony.Sms.ADDRESS)
-                val bodyIdx = cursor.getColumnIndex(android.provider.Telephony.Sms.BODY)
-                val dateIdx = cursor.getColumnIndex(android.provider.Telephony.Sms.DATE)
-                if (addrIdx < 0 || bodyIdx < 0 || dateIdx < 0) return@use
+            try {
+                appContext.contentResolver.query(
+                    android.provider.Telephony.Sms.Inbox.CONTENT_URI,
+                    arrayOf(
+                        android.provider.Telephony.Sms.ADDRESS,
+                        android.provider.Telephony.Sms.BODY,
+                        android.provider.Telephony.Sms.DATE,
+                    ),
+                    "${android.provider.Telephony.Sms.DATE} >= ?",
+                    arrayOf(minTimestamp.toString()),
+                    "${android.provider.Telephony.Sms.DATE} ASC"
+                )?.use { cursor ->
+                    val addrIdx = cursor.getColumnIndex(android.provider.Telephony.Sms.ADDRESS)
+                    val bodyIdx = cursor.getColumnIndex(android.provider.Telephony.Sms.BODY)
+                    val dateIdx = cursor.getColumnIndex(android.provider.Telephony.Sms.DATE)
+                    if (addrIdx < 0 || bodyIdx < 0 || dateIdx < 0) return@use
 
-                while (cursor.moveToNext()) {
-                    val addr = cursor.getString(addrIdx).orEmpty()
-                    val body = cursor.getString(bodyIdx).orEmpty()
-                    val dateMillis = cursor.getLong(dateIdx)
-                    if (dateMillis > maxSeenTimestamp) maxSeenTimestamp = dateMillis
-                    if (dateMillis >= s.smsEnabledAnchorMillis && addr.isNotBlank() && body.isNotBlank()) {
-                        val parsed = com.lokesh.tally.util.IndianSmsEngine.parse(
-                            sender = addr,
-                            body = body,
-                            smsTimestampMillis = dateMillis,
-                            spec = s.currencySpec,
-                            mutedSenderCores = s.smsMutedSenders,
-                        )
-                        if (parsed != null && stageParsedSmsInternal(parsed, s)) {
-                            stagedCount++
+                    while (cursor.moveToNext()) {
+                        val addr = cursor.getString(addrIdx).orEmpty()
+                        val body = cursor.getString(bodyIdx).orEmpty()
+                        val dateMillis = cursor.getLong(dateIdx)
+                        if (dateMillis > maxSeenTimestamp) maxSeenTimestamp = dateMillis
+                        if (dateMillis >= s.smsEnabledAnchorMillis && addr.isNotBlank() && body.isNotBlank()) {
+                            val parsed = com.lokesh.tally.util.IndianSmsEngine.parse(
+                                sender = addr,
+                                body = body,
+                                smsTimestampMillis = dateMillis,
+                                spec = s.currencySpec,
+                                mutedSenderCores = s.smsMutedSenders,
+                            )
+                            if (parsed != null) {
+                                parsedCandidates.add(parsed)
+                            }
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                return@withLock 0
             }
-        }
 
-        if (maxSeenTimestamp > s.smsLastScannedMillis) {
-            settings.updateSmsLastScannedMillis(maxSeenTimestamp)
+            val stagedCount = if (parsedCandidates.isNotEmpty()) {
+                stageParsedSmsBatchInternal(parsedCandidates, s)
+            } else 0
+
+            // Advance watermark strictly AFTER staging commits cleanly (never past failed/cancelled rows)
+            if (maxSeenTimestamp > s.smsLastScannedMillis) {
+                settings.updateSmsLastScannedMillis(maxSeenTimestamp)
+            }
+            stagedCount
         }
-        stagedCount
     }
 
-    private suspend fun stageParsedSmsInternal(
-        parsed: com.lokesh.tally.util.ParsedIndianSms,
+    private suspend fun stageParsedSmsBatchInternal(
+        parsedList: List<com.lokesh.tally.util.ParsedIndianSms>,
         s: AppSettings,
-    ): Boolean = db.withTransaction {
-        // 1. Exact externalKey dedup (covers PENDING, CONFIRMED, and DISMISSED tombstones)
-        if (dao.findPendingSmsByExternalKey(parsed.externalKey) != null) return@withTransaction false
+    ): Int = db.withTransaction {
+        if (parsedList.isEmpty()) return@withTransaction 0
+
+        // 1. Exact externalKey dedup FIRST (covers PENDING, CONFIRMED, and DISMISSED tombstones)
+        val unseen = parsedList
+            .distinctBy { it.externalKey }
+            .filter { dao.findPendingSmsByExternalKey(it.externalKey) == null }
+        if (unseen.isEmpty()) return@withTransaction 0
 
         val allAccounts = dao.getAllAccounts().filter { !it.archived }
         val allCategories = dao.getAllCategories().filter { !it.archived }
@@ -3020,276 +3077,312 @@ class TallyRepository private constructor(val appContext: Context) {
         val allInvestments = dao.getAllInvestments().filter { !it.archived }
         val allLoans = dao.getAllEmiLoans().filter { it.active }
         val recentEntries = dao.getAllEntriesChronological().asReversed()
-
-        val matchedAcc = com.lokesh.tally.util.IndianSmsEngine.matchAccountForSms(
-            last4 = parsed.accountLast4,
-            isCreditCardHint = parsed.isCreditCardHint,
-            accounts = allAccounts,
-            defaultLiquidAccountId = s.defaultAccountId,
-            senderCore = parsed.senderCore,
-            rawBody = parsed.rawBody,
-            isDebitCardSpend = parsed.isDebitCardSpend,
-        )
-
-        val matchedTargetAcc = if (parsed.detectedType == EntryType.CARD_BILL_PAYMENT) {
-            com.lokesh.tally.util.IndianSmsEngine.matchAccountForSms(
-                last4 = parsed.targetAccountLast4,
-                isCreditCardHint = true,
-                accounts = allAccounts,
-                defaultLiquidAccountId = null,
-                senderCore = parsed.senderCore,
-                rawBody = parsed.rawBody,
-            ) ?: allAccounts.filter { it.kind == AccountKind.CREDIT_CARD }.takeIf { it.size == 1 }?.first()
-        } else null
-
-        // 2. Reference ID (UTR / RRN) check: skip if already in Ledger, OR pair opposite legs sharing the same UTR!
-        if (parsed.referenceId.isNotBlank()) {
-            if (dao.countByReferenceId(parsed.referenceId) > 0) return@withTransaction false
-
-            val sameRefPending = dao.findPendingSmsByReferenceId(parsed.referenceId)
-            for (existing in sameRefPending) {
-                if (existing.amountMinor == parsed.amountMinor && existing.status == PendingSmsStatus.PENDING) {
-                    val mergedCardPay = tryMergeIntoCardBillPayment(existing, parsed, matchedAcc, matchedTargetAcc, allAccounts)
-                    if (mergedCardPay != null) {
-                        dao.updatePendingSms(mergedCardPay)
-                        return@withTransaction false
-                    }
-                    val mergedTransfer = tryMergeIntoSelfTransfer(
-                        existing = existing,
-                        incoming = parsed,
-                        incomingAcc = matchedAcc,
-                        allAccounts = allAccounts,
-                        userName = s.userName,
-                        hasMatchingReference = true,
-                    )
-                    if (mergedTransfer != null) {
-                        dao.updatePendingSms(mergedTransfer)
-                        return@withTransaction false
-                    }
-                }
-                // Duplicate SMS with exact same UTR already staged/confirmed/dismissed
-                return@withTransaction false
-            }
-        }
-
-        // 3. Cross-SMS Pairing within ±24h:
-        //    3a. Normalized UTR/RRN match (e.g. "UPI635117358392" vs "635117358392") for Card Bill Pay or Self-Transfer
-        //    3b. Credit Card Bill Payment (Bank debit via Amazon Pay / CRED / CheQ / BBPS / NEFT / IMPS + Card payment receipt)
-        //    3c. No-UTR Self-Transfer between 2 distinct owned liquid accounts (±30m, or ±2h when user's own name / SELF appears)
-        val canPairInBaseCurrency = parsed.detectedCurrencyCode.isBlank() ||
-            parsed.detectedCurrencyCode.equals(s.currencyCode, ignoreCase = true)
-        val window24h = if (canPairInBaseCurrency) {
-            dao.findPendingSmsInWindow(
-                minMillis = parsed.smsTimestampMillis - 86_400_000L,
-                maxMillis = parsed.smsTimestampMillis + 86_400_000L,
-            ).filter {
-                it.status == PendingSmsStatus.PENDING &&
-                    it.amountMinor == parsed.amountMinor &&
-                    !it.requiresManualCurrencyConversion(s.currencyCode)
-            }
-        } else emptyList()
-
-        val incomingNormRef = normalizeReferenceForPairing(parsed.referenceId)
-        if (incomingNormRef.length >= 7) {
-            for (existing in window24h) {
-                val existingNormRef = normalizeReferenceForPairing(existing.referenceId)
-                if (existingNormRef == incomingNormRef) {
-                    val mergedCardPay = tryMergeIntoCardBillPayment(existing, parsed, matchedAcc, matchedTargetAcc, allAccounts)
-                    if (mergedCardPay != null) {
-                        dao.updatePendingSms(mergedCardPay)
-                        return@withTransaction false
-                    }
-                    val mergedTransfer = tryMergeIntoSelfTransfer(
-                        existing = existing,
-                        incoming = parsed,
-                        incomingAcc = matchedAcc,
-                        allAccounts = allAccounts,
-                        userName = s.userName,
-                        hasMatchingReference = true,
-                    )
-                    if (mergedTransfer != null) {
-                        dao.updatePendingSms(mergedTransfer)
-                        return@withTransaction false
-                    }
-                }
-            }
-        }
-
-        for (existing in window24h) {
-            val mergedCardPay = tryMergeIntoCardBillPayment(existing, parsed, matchedAcc, matchedTargetAcc, allAccounts)
-            if (mergedCardPay != null) {
-                dao.updatePendingSms(mergedCardPay)
-                return@withTransaction false
-            }
-        }
-
-        for (existing in window24h) {
-            val deltaMillis = kotlin.math.abs(existing.smsTimestampMillis - parsed.smsTimestampMillis)
-            val maxAllowedMillis = if (hasSelfOrUserHint(existing, parsed, s.userName)) 7_200_000L else 1_800_000L
-            if (deltaMillis <= maxAllowedMillis) {
-                val mergedTransfer = tryMergeIntoSelfTransfer(
-                    existing = existing,
-                    incoming = parsed,
-                    incomingAcc = matchedAcc,
-                    allAccounts = allAccounts,
-                    userName = s.userName,
-                    hasMatchingReference = false,
-                )
-                if (mergedTransfer != null) {
-                    dao.updatePendingSms(mergedTransfer)
-                    return@withTransaction false
-                }
-            }
-        }
-
+        val memoryIndex = IndianSmsEngine.buildCounterpartyMemoryIndex(recentEntries)
         val activeInvIds = allInvestments.map { it.id }.toSet()
         val activeLoanIds = allLoans.map { it.id }.toSet()
-        val debitRecall = if (
-            parsed.detectedType == EntryType.EXPENSE ||
-            parsed.detectedType == EntryType.INVEST_BUY ||
-            parsed.detectedType == EntryType.LOAN_EMI_PAYMENT
-        ) {
-            IndianSmsEngine.recallHistoricalDebit(
-                parsed = parsed,
-                pastEntries = recentEntries,
-                categories = allCategories,
-                activeInvestmentIds = activeInvIds,
-                activeLoanIds = activeLoanIds,
-            )
-        } else null
-
-        val recalledType = debitRecall?.detectedType ?: parsed.detectedType
-        val suggestedTitleResolved = when {
-            debitRecall != null -> debitRecall.suggestedTitle
-            parsed.detectedType == EntryType.INCOME ->
-                IndianSmsEngine.suggestHistoricalIncomeTitle(parsed, recentEntries)
-            else -> parsed.suggestedTitle
-        }
-
-        val suggestedStreamId = if (recalledType == EntryType.INCOME) {
-            com.lokesh.tally.util.IndianSmsEngine.suggestIncomeStreamId(
-                title = parsed.suggestedTitle,
-                rawBody = parsed.rawBody,
-                streams = allStreams,
-                isCreditCardHint = parsed.isCreditCardHint || matchedAcc?.kind == AccountKind.CREDIT_CARD,
-                pastEntries = recentEntries,
-            )
-        } else null
-
-        val isIncomeRefund = recalledType == EntryType.INCOME && suggestedStreamId == null
-        val suggestedCatId = when {
-            recalledType == EntryType.EXPENSE -> {
-                debitRecall?.suggestedCategoryId ?: IndianSmsEngine.suggestCategoryId(
-                    merchant = parsed.merchant,
-                    title = suggestedTitleResolved,
-                    rawBody = parsed.rawBody,
-                    categories = allCategories,
-                    pastEntries = recentEntries,
-                )
-            }
-            isIncomeRefund -> {
-                IndianSmsEngine.suggestRefundCategoryId(
-                    merchant = parsed.merchant,
-                    title = suggestedTitleResolved,
-                    rawBody = parsed.rawBody,
-                    categories = allCategories,
-                    pastEntries = recentEntries,
-                )
-            }
-            else -> null
-        }
-
-        val suggestedInvId = when {
-            recalledType != EntryType.INVEST_BUY -> null
-            debitRecall?.suggestedInvestmentId != null -> debitRecall.suggestedInvestmentId
-            allInvestments.isNotEmpty() -> {
-                allInvestments.firstOrNull { inv ->
-                    parsed.rawBody.contains(inv.name, ignoreCase = true) ||
-                        (parsed.merchant.isNotBlank() && inv.name.contains(parsed.merchant, ignoreCase = true))
-                }?.id ?: allInvestments.first().id
-            }
-            else -> null
-        }
-
-        val suggestedLoanId = when {
-            recalledType != EntryType.LOAN_EMI_PAYMENT -> null
-            debitRecall?.suggestedEmiLoanId != null -> debitRecall.suggestedEmiLoanId
-            allLoans.isNotEmpty() -> {
-                allLoans.firstOrNull { it.monthlyInstallmentMinor == parsed.amountMinor }?.id
-                    ?: allLoans.first().id
-            }
-            else -> null
-        }
-
-        // Keep INVEST_BUY intact even with zero buckets so SmsReviewSheet shows "+ Add Investment Bucket" directly!
-        // Only downgrade LOAN_EMI_PAYMENT when no active loan exists yet.
-        val effectiveType = when {
-            recalledType == EntryType.LOAN_EMI_PAYMENT && suggestedLoanId == null -> EntryType.EXPENSE
-            else -> recalledType
-        }
-        val finalCatId = if (effectiveType == EntryType.EXPENSE && suggestedCatId == null) {
-            IndianSmsEngine.suggestCategoryId(
-                merchant = parsed.merchant,
-                title = suggestedTitleResolved,
-                rawBody = parsed.rawBody,
-                categories = allCategories,
-                pastEntries = recentEntries,
-            )
-        } else suggestedCatId
-
         val activeTimeline = dao.getEffectiveActiveTimeline(Dates.todayEpochDay())
-        val suggestedTimelineId = if (activeTimeline != null) {
-            when {
-                effectiveType == EntryType.EXPENSE &&
-                    TimelineCalculator.isEpochDayInActiveWindow(activeTimeline, parsed.epochDay) -> activeTimeline.id
-                effectiveType == EntryType.INCOME && isIncomeRefund -> {
-                    val tripExpenses = recentEntries.filter {
-                        it.timelineId == activeTimeline.id && it.type == EntryType.EXPENSE
+        val activeTripExpenses = if (activeTimeline != null) {
+            recentEntries.filter { it.timelineId == activeTimeline.id && it.type == EntryType.EXPENSE }
+        } else emptyList()
+
+        var stagedCount = 0
+        for (parsed in unseen) {
+            val matchedAcc = com.lokesh.tally.util.IndianSmsEngine.matchAccountForSms(
+                last4 = parsed.accountLast4,
+                isCreditCardHint = parsed.isCreditCardHint,
+                accounts = allAccounts,
+                defaultLiquidAccountId = s.defaultAccountId,
+                senderCore = parsed.senderCore,
+                rawBody = parsed.rawBody,
+                isDebitCardSpend = parsed.isDebitCardSpend,
+            )
+
+            val matchedTargetAcc = if (parsed.detectedType == EntryType.CARD_BILL_PAYMENT) {
+                com.lokesh.tally.util.IndianSmsEngine.matchAccountForSms(
+                    last4 = parsed.targetAccountLast4,
+                    isCreditCardHint = true,
+                    accounts = allAccounts,
+                    defaultLiquidAccountId = null,
+                    senderCore = parsed.senderCore,
+                    rawBody = parsed.rawBody,
+                ) ?: allAccounts.filter { it.kind == AccountKind.CREDIT_CARD }.takeIf { it.size == 1 }?.first()
+            } else null
+
+            // 2. Reference ID (UTR / RRN) check: skip only same-direction duplicates, OR pair opposite legs sharing the same UTR!
+            var skipCurrent = false
+            if (parsed.referenceId.isNotBlank()) {
+                val incomingLegs = entryDirectionLegs(parsed.detectedType, matchedAcc?.id, matchedTargetAcc?.id)
+                val sameRefLedger = dao.findEntriesByReferenceId(parsed.referenceId)
+                if (sameRefLedger.any { e ->
+                        sharesCompatibleDirectionLeg(incomingLegs, entryDirectionLegs(e.type, e.accountId, e.targetAccountId))
                     }
-                    if (TimelineCalculator.doesRefundMatchTripPayment(
-                            refundAmountMinor = parsed.amountMinor,
-                            refundTitle = suggestedTitleResolved,
-                            refundMerchant = parsed.merchant,
-                            refundRawSms = IndianSmsEngine.formatStoredRawSms(parsed.sender, parsed.rawBody),
-                            refundAccountId = matchedAcc?.id,
-                            tripExpenses = tripExpenses,
+                ) {
+                    continue
+                }
+
+                val sameRefPending = dao.findPendingSmsByReferenceId(parsed.referenceId)
+                for (existing in sameRefPending) {
+                    if (existing.amountMinor == parsed.amountMinor && existing.status == PendingSmsStatus.PENDING) {
+                        val mergedCardPay = tryMergeIntoCardBillPayment(existing, parsed, matchedAcc, matchedTargetAcc, allAccounts)
+                        if (mergedCardPay != null) {
+                            dao.updatePendingSms(mergedCardPay)
+                            skipCurrent = true
+                            break
+                        }
+                        val mergedTransfer = tryMergeIntoSelfTransfer(
+                            existing = existing,
+                            incoming = parsed,
+                            incomingAcc = matchedAcc,
+                            allAccounts = allAccounts,
+                            userName = s.userName,
+                            hasMatchingReference = true,
                         )
-                    ) activeTimeline.id else null
+                        if (mergedTransfer != null) {
+                            dao.updatePendingSms(mergedTransfer)
+                            skipCurrent = true
+                            break
+                        }
+                    }
+                    val existingLegs = entryDirectionLegs(
+                        existing.detectedType,
+                        existing.matchedAccountId,
+                        existing.matchedTargetAccountId,
+                    )
+                    // Only drop when the same direction leg already exists; allow opposite-direction reversals/mandate refunds!
+                    if (sharesCompatibleDirectionLeg(incomingLegs, existingLegs)) {
+                        skipCurrent = true
+                        break
+                    }
+                }
+            }
+            if (skipCurrent) continue
+
+            // 3. Cross-SMS Pairing within ±24h:
+            //    3a. Normalized UTR/RRN match (e.g. "UPI635117358392" vs "635117358392") for Card Bill Pay or Self-Transfer
+            //    3b. Credit Card Bill Payment (Bank debit via Amazon Pay / CRED / CheQ / BBPS / NEFT / IMPS + Card payment receipt)
+            //    3c. No-UTR Self-Transfer between 2 distinct owned liquid accounts (±30m, or ±2h when user's own name / SELF appears)
+            val canPairInBaseCurrency = parsed.detectedCurrencyCode.isBlank() ||
+                parsed.detectedCurrencyCode.equals(s.currencyCode, ignoreCase = true)
+            val window24h = if (canPairInBaseCurrency) {
+                dao.findPendingSmsInWindow(
+                    minMillis = parsed.smsTimestampMillis - 86_400_000L,
+                    maxMillis = parsed.smsTimestampMillis + 86_400_000L,
+                ).filter {
+                    it.status == PendingSmsStatus.PENDING &&
+                        it.amountMinor == parsed.amountMinor &&
+                        !it.requiresManualCurrencyConversion(s.currencyCode)
+                }
+            } else emptyList()
+
+            val incomingNormRef = normalizeReferenceForPairing(parsed.referenceId)
+            if (incomingNormRef.length >= 7) {
+                for (existing in window24h) {
+                    val existingNormRef = normalizeReferenceForPairing(existing.referenceId)
+                    if (existingNormRef == incomingNormRef) {
+                        val mergedCardPay = tryMergeIntoCardBillPayment(existing, parsed, matchedAcc, matchedTargetAcc, allAccounts)
+                        if (mergedCardPay != null) {
+                            dao.updatePendingSms(mergedCardPay)
+                            skipCurrent = true
+                            break
+                        }
+                        val mergedTransfer = tryMergeIntoSelfTransfer(
+                            existing = existing,
+                            incoming = parsed,
+                            incomingAcc = matchedAcc,
+                            allAccounts = allAccounts,
+                            userName = s.userName,
+                            hasMatchingReference = true,
+                        )
+                        if (mergedTransfer != null) {
+                            dao.updatePendingSms(mergedTransfer)
+                            skipCurrent = true
+                            break
+                        }
+                    }
+                }
+            }
+            if (skipCurrent) continue
+
+            for (existing in window24h) {
+                val mergedCardPay = tryMergeIntoCardBillPayment(existing, parsed, matchedAcc, matchedTargetAcc, allAccounts)
+                if (mergedCardPay != null) {
+                    dao.updatePendingSms(mergedCardPay)
+                    skipCurrent = true
+                    break
+                }
+            }
+            if (skipCurrent) continue
+
+            for (existing in window24h) {
+                val deltaMillis = kotlin.math.abs(existing.smsTimestampMillis - parsed.smsTimestampMillis)
+                val maxAllowedMillis = if (hasSelfOrUserHint(existing, parsed, s.userName)) 7_200_000L else 1_800_000L
+                if (deltaMillis <= maxAllowedMillis) {
+                    val mergedTransfer = tryMergeIntoSelfTransfer(
+                        existing = existing,
+                        incoming = parsed,
+                        incomingAcc = matchedAcc,
+                        allAccounts = allAccounts,
+                        userName = s.userName,
+                        hasMatchingReference = false,
+                    )
+                    if (mergedTransfer != null) {
+                        dao.updatePendingSms(mergedTransfer)
+                        skipCurrent = true
+                        break
+                    }
+                }
+            }
+            if (skipCurrent) continue
+
+            val debitRecall = if (
+                parsed.detectedType == EntryType.EXPENSE ||
+                parsed.detectedType == EntryType.INVEST_BUY ||
+                parsed.detectedType == EntryType.LOAN_EMI_PAYMENT
+            ) {
+                IndianSmsEngine.recallHistoricalDebit(
+                    parsed = parsed,
+                    pastEntries = recentEntries,
+                    categories = allCategories,
+                    activeInvestmentIds = activeInvIds,
+                    activeLoanIds = activeLoanIds,
+                    memoryIndex = memoryIndex,
+                )
+            } else null
+
+            val recalledType = debitRecall?.detectedType ?: parsed.detectedType
+            val suggestedTitleResolved = when {
+                debitRecall != null -> debitRecall.suggestedTitle
+                parsed.detectedType == EntryType.INCOME ->
+                    IndianSmsEngine.suggestHistoricalIncomeTitle(parsed, recentEntries, memoryIndex = memoryIndex)
+                else -> parsed.suggestedTitle
+            }
+
+            val suggestedStreamId = if (recalledType == EntryType.INCOME) {
+                com.lokesh.tally.util.IndianSmsEngine.suggestIncomeStreamId(
+                    title = parsed.suggestedTitle,
+                    rawBody = parsed.rawBody,
+                    streams = allStreams,
+                    isCreditCardHint = parsed.isCreditCardHint || matchedAcc?.kind == AccountKind.CREDIT_CARD,
+                    pastEntries = recentEntries,
+                    memoryIndex = memoryIndex,
+                )
+            } else null
+
+            val isIncomeRefund = recalledType == EntryType.INCOME && suggestedStreamId == null
+            val suggestedCatId = when {
+                recalledType == EntryType.EXPENSE -> {
+                    debitRecall?.suggestedCategoryId ?: IndianSmsEngine.suggestCategoryId(
+                        merchant = parsed.merchant,
+                        title = suggestedTitleResolved,
+                        rawBody = parsed.rawBody,
+                        categories = allCategories,
+                        pastEntries = recentEntries,
+                        memoryIndex = memoryIndex,
+                    )
+                }
+                isIncomeRefund -> {
+                    IndianSmsEngine.suggestRefundCategoryId(
+                        merchant = parsed.merchant,
+                        title = suggestedTitleResolved,
+                        rawBody = parsed.rawBody,
+                        categories = allCategories,
+                        pastEntries = recentEntries,
+                        memoryIndex = memoryIndex,
+                    )
                 }
                 else -> null
             }
-        } else null
 
-        val rowId = dao.insertPendingSmsIgnore(
-            PendingSmsItem(
-                externalKey = parsed.externalKey,
-                sender = parsed.sender,
-                rawBody = parsed.rawBody,
-                smsTimestampMillis = parsed.smsTimestampMillis,
-                epochDay = parsed.epochDay,
-                detectedType = effectiveType,
-                amountMinor = parsed.amountMinor,
-                accountLast4 = parsed.accountLast4,
-                targetAccountLast4 = parsed.targetAccountLast4,
-                isCreditCardHint = parsed.isCreditCardHint,
-                matchedAccountId = matchedAcc?.id,
-                matchedTargetAccountId = matchedTargetAcc?.id,
-                suggestedTitle = suggestedTitleResolved,
-                merchant = parsed.merchant,
-                referenceId = parsed.referenceId,
-                suggestedCategoryId = finalCatId,
-                suggestedStreamId = suggestedStreamId,
-                suggestedInvestmentId = suggestedInvId,
-                suggestedEmiLoanId = suggestedLoanId,
-                suggestedTimelineId = suggestedTimelineId,
-                reportedAvlBalanceMinor = parsed.reportedAvlBalanceMinor,
-                reportedAvlLimitMinor = parsed.reportedAvlLimitMinor,
-                detectedCurrencyCode = parsed.detectedCurrencyCode,
-                foreignAmountDisplay = parsed.foreignAmountDisplay,
-                status = PendingSmsStatus.PENDING,
+            val suggestedInvId = when {
+                recalledType != EntryType.INVEST_BUY -> null
+                debitRecall?.suggestedInvestmentId != null -> debitRecall.suggestedInvestmentId
+                allInvestments.isNotEmpty() -> {
+                    allInvestments.firstOrNull { inv ->
+                        parsed.rawBody.contains(inv.name, ignoreCase = true) ||
+                            (parsed.merchant.isNotBlank() && inv.name.contains(parsed.merchant, ignoreCase = true))
+                    }?.id ?: allInvestments.first().id
+                }
+                else -> null
+            }
+
+            val suggestedLoanId = when {
+                recalledType != EntryType.LOAN_EMI_PAYMENT -> null
+                debitRecall?.suggestedEmiLoanId != null -> debitRecall.suggestedEmiLoanId
+                allLoans.isNotEmpty() -> {
+                    allLoans.firstOrNull { it.monthlyInstallmentMinor == parsed.amountMinor }?.id
+                        ?: allLoans.first().id
+                }
+                else -> null
+            }
+
+            // Keep INVEST_BUY intact even with zero buckets so SmsReviewSheet shows "+ Add Investment Bucket" directly!
+            // Only downgrade LOAN_EMI_PAYMENT when no active loan exists yet.
+            val effectiveType = when {
+                recalledType == EntryType.LOAN_EMI_PAYMENT && suggestedLoanId == null -> EntryType.EXPENSE
+                else -> recalledType
+            }
+            val finalCatId = if (effectiveType == EntryType.EXPENSE && suggestedCatId == null) {
+                IndianSmsEngine.suggestCategoryId(
+                    merchant = parsed.merchant,
+                    title = suggestedTitleResolved,
+                    rawBody = parsed.rawBody,
+                    categories = allCategories,
+                    pastEntries = recentEntries,
+                    memoryIndex = memoryIndex,
+                )
+            } else suggestedCatId
+
+            val suggestedTimelineId = if (activeTimeline != null) {
+                when {
+                    effectiveType == EntryType.EXPENSE &&
+                        TimelineCalculator.isEpochDayInActiveWindow(activeTimeline, parsed.epochDay) -> activeTimeline.id
+                    effectiveType == EntryType.INCOME && isIncomeRefund -> {
+                        if (TimelineCalculator.doesRefundMatchTripPayment(
+                                refundAmountMinor = parsed.amountMinor,
+                                refundTitle = suggestedTitleResolved,
+                                refundMerchant = parsed.merchant,
+                                refundRawSms = IndianSmsEngine.formatStoredRawSms(parsed.sender, parsed.rawBody),
+                                refundAccountId = matchedAcc?.id,
+                                tripExpenses = activeTripExpenses,
+                            )
+                        ) activeTimeline.id else null
+                    }
+                    else -> null
+                }
+            } else null
+
+            val rowId = dao.insertPendingSmsIgnore(
+                PendingSmsItem(
+                    externalKey = parsed.externalKey,
+                    sender = parsed.sender,
+                    rawBody = parsed.rawBody,
+                    smsTimestampMillis = parsed.smsTimestampMillis,
+                    epochDay = parsed.epochDay,
+                    detectedType = effectiveType,
+                    amountMinor = parsed.amountMinor,
+                    accountLast4 = parsed.accountLast4,
+                    targetAccountLast4 = parsed.targetAccountLast4,
+                    isCreditCardHint = parsed.isCreditCardHint,
+                    matchedAccountId = matchedAcc?.id,
+                    matchedTargetAccountId = matchedTargetAcc?.id,
+                    suggestedTitle = suggestedTitleResolved,
+                    merchant = parsed.merchant,
+                    referenceId = parsed.referenceId,
+                    suggestedCategoryId = finalCatId,
+                    suggestedStreamId = suggestedStreamId,
+                    suggestedInvestmentId = suggestedInvId,
+                    suggestedEmiLoanId = suggestedLoanId,
+                    suggestedTimelineId = suggestedTimelineId,
+                    reportedAvlBalanceMinor = parsed.reportedAvlBalanceMinor,
+                    reportedAvlLimitMinor = parsed.reportedAvlLimitMinor,
+                    detectedCurrencyCode = parsed.detectedCurrencyCode,
+                    foreignAmountDisplay = parsed.foreignAmountDisplay,
+                    status = PendingSmsStatus.PENDING,
+                )
             )
-        )
-        rowId > 0L
+            if (rowId > 0L) stagedCount++
+        }
+        stagedCount
     }
 
     suspend fun updatePendingSmsDraft(item: PendingSmsItem) = withContext(Dispatchers.IO) {
@@ -3376,24 +3469,10 @@ class TallyRepository private constructor(val appContext: Context) {
                 dao.updatePendingSms(updated)
             }
 
-            // Also auto-match any other pending SMS items sharing those same tail digits!
+            // Also auto-match any other pending SMS items sharing those same tail digits (strictly same kind: bank vs card)!
             if (cleanLast4.length >= 2) {
-                if (!isCard) {
-                    dao.assignAccountToUnmatchedPendingSms(cleanLast4, newAccId)
-                }
-                dao.assignTargetAccountToUnmatchedPendingSms(cleanLast4, newAccId)
-                if (isCard) {
-                    // Link other pending credit-card swipes/refunds with this card tail
-                    for (other in dao.getActivePendingSmsItems()) {
-                        if (other.id != pendingItemId &&
-                            other.matchedAccountId == null &&
-                            other.isCreditCardHint &&
-                            other.accountLast4 == cleanLast4
-                        ) {
-                            dao.updatePendingSms(other.copy(matchedAccountId = newAccId))
-                        }
-                    }
-                }
+                dao.assignAccountToUnmatchedPendingSms(cleanLast4, newAccId, isCard)
+                dao.assignTargetAccountToUnmatchedPendingSms(cleanLast4, newAccId, isCard)
             }
             newAccId
         }
@@ -3480,12 +3559,13 @@ class TallyRepository private constructor(val appContext: Context) {
                 if (acc.last4Digits.isBlank()) {
                     dao.updateAccount(acc.copy(last4Digits = cleanLast4))
                 }
+                val isCard = acc.kind == AccountKind.CREDIT_CARD
                 if (asTarget) {
-                    dao.assignTargetAccountToUnmatchedPendingSms(cleanLast4, accountId)
+                    dao.assignTargetAccountToUnmatchedPendingSms(cleanLast4, accountId, isCard)
                 } else {
-                    dao.assignAccountToUnmatchedPendingSms(cleanLast4, accountId)
+                    dao.assignAccountToUnmatchedPendingSms(cleanLast4, accountId, isCard)
+                    dao.assignTargetAccountToUnmatchedPendingSms(cleanLast4, accountId, isCard)
                 }
-                dao.assignTargetAccountToUnmatchedPendingSms(cleanLast4, accountId)
             }
         }
 
@@ -3568,9 +3648,7 @@ class TallyRepository private constructor(val appContext: Context) {
 
         val result = db.withTransaction {
             val peopleById = dao.getAllPeople().filter { !it.archived }.associateBy { it.id }
-            val ready = preReady.filter { item ->
-                !item.detectedType.startsWith("IOU_") || validatePendingSmsIouError(item, peopleById, spec) == null
-            }
+            val ready = EntryDraftValidator.filterValidPendingSmsBatch(preReady, peopleById, spec)
             if (ready.isEmpty()) return@withTransaction null
             val fallbackCatId = dao.getAllCategories().firstOrNull { !it.archived }?.id
             val validTimelineIds = dao.getAllTimelines().filter { !it.archived }.map { it.id }.toSet()
@@ -4033,10 +4111,7 @@ class TallyRepository private constructor(val appContext: Context) {
 
         val result = db.withTransaction {
             val peopleById = dao.getAllPeople().filter { !it.archived }.associateBy { it.id }
-            val validated = ready.filter { row ->
-                !row.detectedType.startsWith("IOU_") ||
-                    validateStatementRowIouError(row, peopleById, spec) == null
-            }
+            val validated = EntryDraftValidator.filterValidStatementRowBatch(ready, peopleById, spec)
             if (validated.isEmpty()) return@withTransaction null
 
             val fallbackCatId = dao.getAllCategories().firstOrNull { !it.archived }?.id

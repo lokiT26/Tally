@@ -440,6 +440,7 @@ fun InsightsScreen(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(t.cardAlt.copy(alpha = 0.55f))
+                                    .clickable { editingStream = st }
                                     .padding(horizontal = 12.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {

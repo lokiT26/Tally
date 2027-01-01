@@ -33,14 +33,15 @@ object Dates {
     fun todayHeader(): String = LocalDate.now().format(headerFmt)
 
     fun formatDayLabel(epochDay: Long): String {
-        val today = todayEpochDay()
+        val nowDate = LocalDate.now()
+        val today = nowDate.toEpochDay()
         return when (epochDay) {
             today -> "Today"
             today - 1 -> "Yesterday"
             today + 1 -> "Tomorrow"
             else -> {
                 val d = LocalDate.ofEpochDay(epochDay)
-                if (d.year == LocalDate.now().year) d.format(shortFmt) else d.format(fullFmt)
+                if (d.year == nowDate.year) d.format(shortFmt) else d.format(fullFmt)
             }
         }
     }

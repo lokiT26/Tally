@@ -173,27 +173,27 @@ object IndianSmsEngine {
     // Bank of Baroda ("Total Bal: Rs. 13,078.39"), SBI/PNB/Canara ("Bal: Rs 8,920.10"), and DR/negative overdraft markers.
     // Groups: 1=kind, 2=kind2, 3=bal, 4=crdr (standard positional groups for 100% Android ICU compatibility)
     private val avlBalanceRegex = Regex(
-        """(?i)(?:\b(avl|avail\.?|avbl|available|clear|eff(?:ective)?|closing|updated|curr(?:ent)?|net|total|a/?c|acct)\s+(?:(?:avl|avail\.?|available|a/?c)\s+)?bal(?:ance)?(?:\s+(?:in|for|of)\s+(?:your\s+)?(?:a/?c|acct|account)\s*(?:no\.?\s*)?[xX*•0-9 -]*)?|(?:;|,|\.|\band)\s*(avl\s+|avail\.?\s+)?bal(?:ance)?|\bbal(?:ance)?\s*(?:is|:))\s*(?:as\s+of\s+[^:is]{1,20}\s*)?(?:is\s*)?[:=-]?\s*(?:INR\.?|Rs\.?|₹)?\s*(-?[0-9][0-9,]*(?:\.[0-9]{1,2})?)(?:/-)?(?:\s*(CR|DR)\b)?"""
+        """(?i)(?:\b(avl|avail\.?|avbl|available|clear|eff(?:ective)?|closing|updated|curr(?:ent)?|net|total|a/?c|acct)\s+(?:(?:avl|avail\.?|available|a/?c)\s+)?bal(?:ance)?(?:\s+(?:in|for|of)\s+(?:your\s+)?(?:a/?c|acct|account)\s*(?:no\.?\s*)?[xX*•0-9 -]*)?|(?:;|,|\.|\band)\s*(avl\s+|avail\.?\s+)?bal(?:ance)?|\bbal(?:ance)?\s*(?:is|:))\s*(?:as\s+of\s+[^:is]{1,20}\s*)?(?:is\s*)?[:=-]?\s*(?:INR\.?|Rs\.?|₹)?\s*(-?[0-9][0-9,]{0,14}(?:\.[0-9]{1,2})?)(?:/-)?(?:\s*(CR|DR)\b)?"""
     )
 
     // Matches all credit card limit labels: "Avl Lmt", "Avbl Lmt" (Kotak), "Avail. Lmt" (HDFC), "Total Avl Limit" (Axis), "Total Available Limit" (IndusInd)
     private val avlLimitRegex = Regex(
-        """(?i)\b(?:total\s+)?(?:avl|avail\.?|avbl|available|curr(?:ent)?|rem(?:aining)?)\s+(?:cr(?:edit)?\s+)?(?:lmt|limit)(?:\s+(?:on|for|of)\s+(?:your\s+)?(?:credit\s+)?card\s*[xX*•0-9 -]*)?\s*(?:is\s*)?[:=-]?\s*(?:INR\.?|Rs\.?|₹)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?:/-)?"""
+        """(?i)\b(?:total\s+)?(?:avl|avail\.?|avbl|available|curr(?:ent)?|rem(?:aining)?)\s+(?:cr(?:edit)?\s+)?(?:lmt|limit)(?:\s+(?:on|for|of)\s+(?:your\s+)?(?:credit\s+)?card\s*[xX*•0-9 -]*)?\s*(?:is\s*)?[:=-]?\s*(?:INR\.?|Rs\.?|₹)?\s*([0-9][0-9,]{0,14}(?:\.[0-9]{1,2})?)(?:/-)?"""
     )
 
     private val cardOutstandingRangeRegex = Regex(
-        """(?i)\b(?:curr(?:ent)?|total)\s+(?:o/s|outstanding)\s*(?:is\s*)?[:=-]?\s*(?:INR\.?|Rs\.?|₹)?\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?(?:/-)?"""
+        """(?i)\b(?:curr(?:ent)?|total)\s+(?:o/s|outstanding)\s*(?:is\s*)?[:=-]?\s*(?:INR\.?|Rs\.?|₹)?\s*[0-9][0-9,]{0,14}(?:\.[0-9]{1,2})?(?:/-)?"""
     )
 
     // Captures currency token + numeric amount across INR (INR, Rs., Rs, ₹) AND foreign currencies (USD, EUR, GBP, AED, SGD, AUD, CAD, JPY, CHF, THB, MYR, $, €, £)
     // Groups: 1=cur1, 2=amt1, 3=amt2, 4=cur2
     private val multiCurrencyAmountRegex = Regex(
-        """(?i)(?:(INR|Rs|₹|USD|EUR|GBP|AED|SGD|AUD|CAD|JPY|CHF|THB|MYR|US\$|\$|€|£)\.?\s*[:=-]?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?:/-)?|([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?:/-)?\s*(INR|Rs\.?|₹|USD|EUR|GBP|AED|SGD|AUD|CAD|JPY|CHF|THB|MYR)\b)"""
+        """(?i)(?:(INR|Rs|₹|USD|EUR|GBP|AED|SGD|AUD|CAD|JPY|CHF|THB|MYR|US\$|\$|€|£)\.?\s*[:=-]?\s*([0-9][0-9,]{0,14}(?:\.[0-9]{1,2})?)(?:/-)?|([0-9][0-9,]{0,14}(?:\.[0-9]{1,2})?)(?:/-)?\s*(INR|Rs\.?|₹|USD|EUR|GBP|AED|SGD|AUD|CAD|JPY|CHF|THB|MYR)\b)"""
     )
 
     // Bare-number fallback when bank omits Rs./INR (e.g. SBI "debited by 340.0", cooperative bank "debit of 4,000 via NEFT")
     private val verbBareAmountRegex = Regex(
-        """(?i)\b(?:debited|credited|refunded|reversed|waived|spent|paid|sent|withdrawn|debit\s+of|credit\s+of|refund\s+of|reversal\s+of|waiver\s+of|withdrawal\s+of|purchase\s+of)\s+(?:by|for|with|of)?\s*(?:INR\.?|Rs\.?|₹)?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\b"""
+        """(?i)\b(?:debited|credited|refunded|reversed|waived|spent|paid|sent|withdrawn|debit\s+of|credit\s+of|refund\s+of|reversal\s+of|waiver\s+of|withdrawal\s+of|purchase\s+of)\s+(?:by|for|with|of)?\s*(?:INR\.?|Rs\.?|₹)?\s*([0-9][0-9,]{0,14}(?:\.[0-9]{1,2})?)\b"""
     )
 
     // Universal Account / Card tail extractor:
@@ -339,25 +339,84 @@ object IndianSmsEngine {
         """(?i)\bon\s+(\d{1,2})[-/](\d{1,2})(?=\s|[.,;\n]|$)"""
     )
 
-    private val dateFormatters: List<DateTimeFormatter> = listOf(
-        "yyyy-MM-dd",
-        "dd-MM-yy",
-        "dd-MM-yyyy",
-        "dd/MM/yy",
-        "dd/MM/yyyy",
-        "dd-MMM-yy",
-        "dd-MMM-yyyy",
-        "dd/MMM/yy",
-        "dd/MMM/yyyy",
-        "dd MMM yy",
-        "dd MMM yyyy",
-        "ddMMMyy",
-        "ddMMMyyyy",
-    ).map { pattern ->
-        DateTimeFormatterBuilder()
-            .parseCaseInsensitive()
-            .appendPattern(pattern)
-            .toFormatter(Locale.ENGLISH)
+    // Precompiled hot-path regexes (zero inline Pattern.compile churn; strictly ICU-safe, zero lookbehinds)
+    private val creditedToCreditCardRegex = Regex("""(?i)\bcredited\s+to\s+your\s+(?:[a-z]+\s+){0,2}credit\s+card\b""")
+    private val creditFromByAtPartyRegex = Regex("""(?i)\b(?:from|by|at)\s+[A-Za-z]{2,}""")
+    private val blockCcFooterRegex = Regex("""(?i)\bblock\s+cc\b""")
+    private val cardBillAppChannelRegex = Regex(
+        """(?i)\b(?:amazon\s+pay\s+cred(?:it)?|cred(?:\s+club|\s+app|\.club)|dreamplug|cheq(?:\s+app|\s+digital)?|billdesk\s*cc|mobikwik\s*cc|paytm\s*cc|phonepe\s*cc|bbps\s*cc|onecard\s*bill|amex\s*epay)\b"""
+    )
+    private val cardBillIssuerTargetRegex = Regex(
+        """(?i)\b(?:to|towards|for|upi[-/ ])\s*(?:sbicard|hdfc\s*card|icici\s*card|axis\s*card|kotak\s*card|bob\s*card|rbl\s*card|indusind\s*card|idfc\s*card|au\s*card|yes\s*card)\b"""
+    )
+    private val loanEmiBodyRegex = Regex(
+        """(?i)\b(?:towards\s+(?:loan\s+)?emi|loan\s+emi|emi\s+debit|ach\s*d[- ].*(?:loan|fin|emi)|nach[- ].*(?:loan|fin|emi))\b"""
+    )
+    private val leadingVpaUpiLabelRegex = Regex("""(?i)^(?:vpa|upi)\s*[:/-]?\s*""")
+    private val leadingVpaUpiSpaceRegex = Regex("""(?i)^(?:vpa|upi)\s+""")
+    private val leadingRailDelimiterPrefixRegex = Regex("""(?i)^(?:vpa|upi|pos|ecom|e-com|int|imps|neft|rtgs|ach|nach)\s*[*:/-]\s*""")
+    private val leadingRailSpacePrefixRegex = Regex("""(?i)^(?:vpa|upi|pos|ecom)\s+""")
+    private val appleBillDescriptorRegex = Regex("""(?i)^apple\.com(?:/bill)?$""")
+    private val leadingWwwUrlRegex = Regex("""(?i)^(?:https?://)?www\.""")
+    private val trailingDomainTldRegex = Regex("""(?i)\.(?:co\.in|com|in|org|net)(?:/[A-Za-z0-9_-]*)?$""")
+    private val leadingHonorificRegex = Regex("""(?i)^(?:m/s\.?|mr\.?|mrs\.?|shri\.?|smt\.?)\s+""")
+    private val trailingSlashIfscRegex = Regex("""(?i)/[A-Z]{4}0[A-Z0-9]{6}$""")
+    private val trailingHyphenOrderDigitsRegex = Regex("""-\d{5,14}$""")
+    private val corporateAndPosCitySuffixRegex = Regex(
+        """(?i)\b(?:pvt\.?\s*ltd\.?|private\s+limited|limited|ltd\.?|(?:bangalore|bengaluru|mumbai|navi\s+mumbai|thane|pune|delhi|new\s+delhi|gurgaon|gurugram|noida|hyderabad|chennai|kolkata|ahmedabad|nagpur|nashik|aurangabad)\s+in)\b"""
+    )
+    private val trailingIndiaWordRegex = Regex("""(?i)\s+india$""")
+    private val multiWhitespaceRegex = Regex("""\s+""")
+    private val internalUpiReversalCodeRegex = Regex("""(?i)^upi\s+\d{8}\s+\d{8,}""")
+    private val upiRetCradjRevCodeRegex = Regex("""(?i)\bupi_\d{8}_\d+_(?:ret|cradj|rev)""")
+    private val refundProbeStripWordsRegex = Regex("""(?i)\b(?:card\s+refund|upi\s+reversal|refund|reversal|cashback|card\s+credit)\b""")
+
+    private fun buildFmt(pattern: String): DateTimeFormatter = DateTimeFormatterBuilder()
+        .parseCaseInsensitive()
+        .appendPattern(pattern)
+        .toFormatter(Locale.ENGLISH)
+
+    private val fmtIsoYmd = buildFmt("yyyy-MM-dd")
+    private val fmtDashShort = buildFmt("dd-MM-yy")
+    private val fmtDashLong = buildFmt("dd-MM-yyyy")
+    private val fmtSlashShort = buildFmt("dd/MM/yy")
+    private val fmtSlashLong = buildFmt("dd/MM/yyyy")
+    private val fmtDashAlphaShort = buildFmt("dd-MMM-yy")
+    private val fmtDashAlphaLong = buildFmt("dd-MMM-yyyy")
+    private val fmtSlashAlphaShort = buildFmt("dd/MMM/yy")
+    private val fmtSlashAlphaLong = buildFmt("dd/MMM/yyyy")
+    private val fmtSpaceAlphaShort = buildFmt("dd MMM yy")
+    private val fmtSpaceAlphaLong = buildFmt("dd MMM yyyy")
+    private val fmtGluedAlphaShort = buildFmt("ddMMMyy")
+    private val fmtGluedAlphaLong = buildFmt("ddMMMyyyy")
+
+    private fun selectDateFormatter(token: String): DateTimeFormatter? {
+        val len = token.length
+        return when {
+            len == 10 && token[4] == '-' && token[7] == '-' -> fmtIsoYmd
+            token.indexOf('-') >= 0 -> {
+                val hasLetter = token.any { it.isLetter() }
+                when {
+                    !hasLetter && len <= 8 -> fmtDashShort
+                    !hasLetter -> fmtDashLong
+                    len <= 9 -> fmtDashAlphaShort
+                    else -> fmtDashAlphaLong
+                }
+            }
+            token.indexOf('/') >= 0 -> {
+                val hasLetter = token.any { it.isLetter() }
+                when {
+                    !hasLetter && len <= 8 -> fmtSlashShort
+                    !hasLetter -> fmtSlashLong
+                    len <= 9 -> fmtSlashAlphaShort
+                    else -> fmtSlashAlphaLong
+                }
+            }
+            token.indexOf(' ') >= 0 -> if (len <= 9) fmtSpaceAlphaShort else fmtSpaceAlphaLong
+            len == 7 -> fmtGluedAlphaShort
+            len == 9 -> fmtGluedAlphaLong
+            else -> null
+        }
     }
 
     private data class CurrencyAmountCandidate(
@@ -446,12 +505,12 @@ object IndianSmsEngine {
         val isCardBillReceivedOnCard = !isRefundOrWaiver && (
             (lower.contains("payment") && (lower.contains("received") || lower.contains("credited")) &&
                 (lower.contains("credit card") || lower.contains("card"))) ||
-                (Regex("""(?i)\bcredited\s+to\s+your\s+(?:[a-z]+\s+){0,2}credit\s+card\b""").containsMatchIn(trimmed) &&
-                    !Regex("""(?i)\b(?:from|by|at)\s+[A-Za-z]{2,}""").containsMatchIn(trimmed))
+                (creditedToCreditCardRegex.containsMatchIn(trimmed) &&
+                    !creditFromByAtPartyRegex.containsMatchIn(trimmed))
             )
 
         val senderCore = senderAnalysis.core
-        val hasBlockCcFooter = Regex("""(?i)\bblock\s+cc\b""").containsMatchIn(trimmed)
+        val hasBlockCcFooter = blockCcFooterRegex.containsMatchIn(trimmed)
         val isCardSwipeOrIssuerSms = hasBlockCcFooter ||
             senderAnalysis.institution?.isCardOnlyIssuer == true ||
             reportedAvlLimitRaw != null ||
@@ -468,12 +527,8 @@ object IndianSmsEngine {
                 lower.contains("cc bill") ||
                 lower.contains("towards credit card") ||
                 lower.contains("card payment") ||
-                Regex(
-                    """(?i)\b(?:amazon\s+pay\s+cred(?:it)?|cred(?:\s+club|\s+app|\.club)|dreamplug|cheq(?:\s+app|\s+digital)?|billdesk\s*cc|mobikwik\s*cc|paytm\s*cc|phonepe\s*cc|bbps\s*cc|onecard\s*bill|amex\s*epay)\b"""
-                ).containsMatchIn(trimmed) ||
-                Regex(
-                    """(?i)\b(?:to|towards|for|upi[-/ ])\s*(?:sbicard|hdfc\s*card|icici\s*card|axis\s*card|kotak\s*card|bob\s*card|rbl\s*card|indusind\s*card|idfc\s*card|au\s*card|yes\s*card)\b"""
-                ).containsMatchIn(trimmed)
+                cardBillAppChannelRegex.containsMatchIn(trimmed) ||
+                cardBillIssuerTargetRegex.containsMatchIn(trimmed)
             )
 
         val isDebit = when {
@@ -698,9 +753,7 @@ object IndianSmsEngine {
     }
 
     private fun isLoanEmiText(text: String): Boolean {
-        return Regex(
-            """(?i)\b(?:towards\s+(?:loan\s+)?emi|loan\s+emi|emi\s+debit|ach\s*d[- ].*(?:loan|fin|emi)|nach[- ].*(?:loan|fin|emi))\b"""
-        ).containsMatchIn(text)
+        return loanEmiBodyRegex.containsMatchIn(text)
     }
 
     // Indian Payment Gateway & POS Terminal Aggregator prefixes (stripped ONLY when followed by a sub-merchant!)
@@ -861,7 +914,7 @@ object IndianSmsEngine {
 
         val rawParty = extractRawPartyFromBody(primaryLeg, isDebit = isDebit)
             .trim()
-            .replace(Regex("""(?i)^(?:vpa|upi)\s*[:/-]?\s*"""), "")
+            .replace(leadingVpaUpiLabelRegex, "")
             .trim(' ', ',', ';', ':', '.')
 
         if (rawParty.isEmpty()) return ""
@@ -959,28 +1012,106 @@ object IndianSmsEngine {
         }
     }
 
+    data class IndexedEntry(val orderIdx: Int, val entry: LedgerEntry)
+
+    data class CategorizedExpenseProbe(
+        val categoryId: Long,
+        val titleLower: String,
+        val merchantLower: String,
+    )
+
+    /**
+     * Transient single-pass `O(N)` in-memory counterparty index built once per SMS sync or PDF import batch.
+     * Preserves Tally's `rawSms`-only persistent VPA memory invariant and exact newest-first tie-breaking.
+     */
+    class CounterpartyMemoryIndex internal constructor(
+        private val debitByKey: Map<String, List<IndexedEntry>>,
+        private val creditByKey: Map<String, List<IndexedEntry>>,
+        internal val categorizedExpenses: List<CategorizedExpenseProbe>,
+        val isEmpty: Boolean,
+    ) {
+        internal fun debitCandidates(key: String): List<IndexedEntry> = debitByKey[key].orEmpty()
+        internal fun creditCandidates(key: String): List<IndexedEntry> = creditByKey[key].orEmpty()
+    }
+
+    fun buildCounterpartyMemoryIndex(pastEntries: List<LedgerEntry>): CounterpartyMemoryIndex {
+        if (pastEntries.isEmpty()) {
+            return CounterpartyMemoryIndex(emptyMap(), emptyMap(), emptyList(), isEmpty = true)
+        }
+        val debitMap = HashMap<String, MutableList<IndexedEntry>>()
+        val creditMap = HashMap<String, MutableList<IndexedEntry>>()
+        val catExpenses = ArrayList<CategorizedExpenseProbe>()
+
+        for (idx in pastEntries.indices) {
+            val e = pastEntries[idx]
+            when (e.type) {
+                EntryType.EXPENSE, EntryType.INVEST_BUY, EntryType.LOAN_EMI_PAYMENT -> {
+                    val indexed = IndexedEntry(idx, e)
+                    var primaryKey = ""
+                    if (e.rawSms.isNotBlank()) {
+                        primaryKey = extractCounterpartyMemoryKey(e.rawSms, isDebit = true)
+                        if (primaryKey.isNotEmpty()) {
+                            debitMap.getOrPut(primaryKey) { ArrayList(2) }.add(indexed)
+                        }
+                    }
+                    if (e.merchantOrPerson.isNotBlank()) {
+                        val merKey = "mer:${e.merchantOrPerson.trim().lowercase(Locale.ENGLISH)}"
+                        if (merKey != primaryKey) {
+                            debitMap.getOrPut(merKey) { ArrayList(2) }.add(indexed)
+                        }
+                    }
+                    if (e.type == EntryType.EXPENSE && e.categoryId != null) {
+                        catExpenses.add(
+                            CategorizedExpenseProbe(
+                                categoryId = e.categoryId,
+                                titleLower = e.title.lowercase(Locale.ENGLISH),
+                                merchantLower = e.merchantOrPerson.lowercase(Locale.ENGLISH),
+                            )
+                        )
+                    }
+                }
+                EntryType.INCOME -> {
+                    if (e.rawSms.isNotBlank()) {
+                        val ck = extractCounterpartyMemoryKey(e.rawSms, isDebit = false)
+                        if (ck.isNotEmpty()) {
+                            creditMap.getOrPut(ck) { ArrayList(2) }.add(IndexedEntry(idx, e))
+                        }
+                    }
+                }
+            }
+        }
+        return CounterpartyMemoryIndex(debitMap, creditMap, catExpenses, isEmpty = false)
+    }
+
     fun recallHistoricalDebit(
         parsed: ParsedIndianSms,
         pastEntries: List<LedgerEntry>,
         categories: List<Category>,
         activeInvestmentIds: Set<Long>,
         activeLoanIds: Set<Long>,
+        memoryIndex: CounterpartyMemoryIndex? = null,
     ): HistoricalDebitRecall? {
         val isDebitType = parsed.detectedType == EntryType.EXPENSE ||
             parsed.detectedType == EntryType.INVEST_BUY ||
             parsed.detectedType == EntryType.LOAN_EMI_PAYMENT
-        if (!isDebitType || pastEntries.isEmpty()) return null
+        if (!isDebitType || (memoryIndex?.isEmpty ?: pastEntries.isEmpty())) return null
 
         val isKnownRetail = parsed.merchant.isNotBlank() && matchesKnownRetailMerchant(parsed.merchant)
         val incomingKey = extractCounterpartyMemoryKey(parsed.rawBody, isDebit = true)
         if (incomingKey.isEmpty()) return null
 
-        val matchedPast = pastEntries.firstOrNull { e ->
-            matchesCounterpartyMemoryKey(e, incomingKey, expectDebit = true) && when (e.type) {
-                EntryType.INVEST_BUY -> !isKnownRetail && !parsed.isCreditCardHint && e.investmentId != null && e.investmentId in activeInvestmentIds
-                EntryType.LOAN_EMI_PAYMENT -> !isKnownRetail && e.emiLoanId != null && e.emiLoanId in activeLoanIds
-                EntryType.EXPENSE -> true
-                else -> false
+        fun isEligible(e: LedgerEntry): Boolean = when (e.type) {
+            EntryType.INVEST_BUY -> !isKnownRetail && !parsed.isCreditCardHint && e.investmentId != null && e.investmentId in activeInvestmentIds
+            EntryType.LOAN_EMI_PAYMENT -> !isKnownRetail && e.emiLoanId != null && e.emiLoanId in activeLoanIds
+            EntryType.EXPENSE -> true
+            else -> false
+        }
+
+        val matchedPast = if (memoryIndex != null) {
+            memoryIndex.debitCandidates(incomingKey).firstOrNull { isEligible(it.entry) }?.entry
+        } else {
+            pastEntries.firstOrNull { e ->
+                matchesCounterpartyMemoryKey(e, incomingKey, expectDebit = true) && isEligible(e)
             }
         } ?: return null
 
@@ -1020,8 +1151,9 @@ object IndianSmsEngine {
     fun suggestHistoricalIncomeTitle(
         parsed: ParsedIndianSms,
         pastEntries: List<LedgerEntry>,
+        memoryIndex: CounterpartyMemoryIndex? = null,
     ): String {
-        if (parsed.detectedType != EntryType.INCOME || pastEntries.isEmpty()) return parsed.suggestedTitle
+        if (parsed.detectedType != EntryType.INCOME || (memoryIndex?.isEmpty ?: pastEntries.isEmpty())) return parsed.suggestedTitle
         if (parsed.isCreditCardHint || isRefundLikeTitle(parsed.suggestedTitle) || isRefundOrWaiverBody(parsed.rawBody)) {
             return parsed.suggestedTitle
         }
@@ -1031,12 +1163,18 @@ object IndianSmsEngine {
         val creditKey = extractCounterpartyMemoryKey(parsed.rawBody, isDebit = false)
         if (creditKey.isEmpty()) return parsed.suggestedTitle
 
-        val matchedPast = pastEntries.firstOrNull { e ->
-            e.type == EntryType.INCOME &&
-                e.incomeStreamId != null &&
-                e.categoryId == null &&
-                !isRefundLikeTitle(e.title) &&
-                matchesCounterpartyMemoryKey(e, creditKey, expectDebit = false)
+        val matchedPast = if (memoryIndex != null) {
+            memoryIndex.creditCandidates(creditKey).firstOrNull { (_, e) ->
+                e.incomeStreamId != null && e.categoryId == null && !isRefundLikeTitle(e.title)
+            }?.entry
+        } else {
+            pastEntries.firstOrNull { e ->
+                e.type == EntryType.INCOME &&
+                    e.incomeStreamId != null &&
+                    e.categoryId == null &&
+                    !isRefundLikeTitle(e.title) &&
+                    matchesCounterpartyMemoryKey(e, creditKey, expectDebit = false)
+            }
         } ?: return parsed.suggestedTitle
 
         val clean = matchedPast.title.trim()
@@ -1046,8 +1184,9 @@ object IndianSmsEngine {
     fun suggestHistoricalTitle(
         parsed: ParsedIndianSms,
         pastEntries: List<LedgerEntry>,
+        memoryIndex: CounterpartyMemoryIndex? = null,
     ): String {
-        if (parsed.detectedType != EntryType.EXPENSE || pastEntries.isEmpty()) return parsed.suggestedTitle
+        if (parsed.detectedType != EntryType.EXPENSE || (memoryIndex?.isEmpty ?: pastEntries.isEmpty())) return parsed.suggestedTitle
         // Keep canonical brand titles for known big multi-category merchants (e.g. Amazon, Flipkart, DMart)
         // so buying "USB Cable" once on Amazon doesn't title every future Amazon order "USB Cable".
         if (parsed.merchant.isNotBlank() && matchesKnownRetailMerchant(parsed.merchant)) {
@@ -1056,8 +1195,12 @@ object IndianSmsEngine {
         val incomingKey = extractCounterpartyMemoryKey(parsed.rawBody, isDebit = true)
         if (incomingKey.isEmpty()) return parsed.suggestedTitle
 
-        val matchedPast = pastEntries.firstOrNull { e ->
-            e.type == EntryType.EXPENSE && matchesCounterpartyMemoryKey(e, incomingKey, expectDebit = true)
+        val matchedPast = if (memoryIndex != null) {
+            memoryIndex.debitCandidates(incomingKey).firstOrNull { it.entry.type == EntryType.EXPENSE }?.entry
+        } else {
+            pastEntries.firstOrNull { e ->
+                e.type == EntryType.EXPENSE && matchesCounterpartyMemoryKey(e, incomingKey, expectDebit = true)
+            }
         } ?: return parsed.suggestedTitle
 
         return cleanRecalledTitle(matchedPast.title, parsed.foreignAmountDisplay, parsed.suggestedTitle)
@@ -1066,7 +1209,7 @@ object IndianSmsEngine {
     fun cleanMerchantName(raw: String): String {
         if (raw.isBlank()) return ""
         val preTrimmed = raw.trim()
-            .replace(Regex("""(?i)^(?:vpa|upi)\s+"""), "")
+            .replace(leadingVpaUpiSpaceRegex, "")
             .trim(' ', ',', ';', ':', '.')
         // Reject bank-masked VPA suffixes ("*qr9x@ptys", "*7766@okbizaxis", "*ABCD@ybl") & machine QR handles ("paytmqr...@paytm")
         if (maskedVpaSuffixRegex.matches(preTrimmed) || machineQrVpaRegex.matches(preTrimmed)) {
@@ -1074,11 +1217,11 @@ object IndianSmsEngine {
         }
         var s = raw.trim()
             .substringBefore("@") // strip UPI VPA domain (@okaxis, @ybl, @oksbi, @paytm)
-            .replace(Regex("""(?i)^(?:vpa|upi|pos|ecom|e-com|int|imps|neft|rtgs|ach|nach)\s*[*:/-]\s*"""), "")
-            .replace(Regex("""(?i)^(?:vpa|upi|pos|ecom)\s+"""), "")
+            .replace(leadingRailDelimiterPrefixRegex, "")
+            .replace(leadingRailSpacePrefixRegex, "")
 
         // Handle "APPLE.COM/BILL" -> "Apple" before domain/slash stripping
-        if (Regex("""(?i)^apple\.com(?:/bill)?$""").matches(s.trim())) {
+        if (appleBillDescriptorRegex.matches(s.trim())) {
             return "Apple"
         }
 
@@ -1105,24 +1248,19 @@ object IndianSmsEngine {
 
         s = s
             // Strip leading URL scheme / www. and trailing domain TLDs (.com, .co.in, .in, .org, .net)
-            .replace(Regex("""(?i)^(?:https?://)?www\."""), "")
-            .replace(Regex("""(?i)\.(?:co\.in|com|in|org|net)(?:/[A-Za-z0-9_-]*)?$"""), "")
+            .replace(leadingWwwUrlRegex, "")
+            .replace(trailingDomainTldRegex, "")
             // Strip Indian bank P2P/firm honorifics ("MR ", "MRS ", "SHRI ", "SMT ", "M/S ")
-            .replace(Regex("""(?i)^(?:m/s\.?|mr\.?|mrs\.?|shri\.?|smt\.?)\s+"""), "")
+            .replace(leadingHonorificRegex, "")
             // Strip trailing IFSC or numeric mobile/order suffix on UPI/NEFT strings (e.g. "BENEFICIARY/HDFC0001234", "MYNTRA-9988776655")
-            .replace(Regex("""(?i)/[A-Z]{4}0[A-Z0-9]{6}$"""), "")
-            .replace(Regex("""-\d{5,14}$"""), "")
+            .replace(trailingSlashIfscRegex, "")
+            .replace(trailingHyphenOrderDigitsRegex, "")
             // Strip corporate suffixes and trailing POS city+country tags ("MUMBAI IN", "PUNE IN", "BANGALORE IN")
-            .replace(
-                Regex(
-                    """(?i)\b(?:pvt\.?\s*ltd\.?|private\s+limited|limited|ltd\.?|(?:bangalore|bengaluru|mumbai|navi\s+mumbai|thane|pune|delhi|new\s+delhi|gurgaon|gurugram|noida|hyderabad|chennai|kolkata|ahmedabad|nagpur|nashik|aurangabad)\s+in)\b"""
-                ),
-                ""
-            )
-            .replace(Regex("""(?i)\s+india$"""), "")
+            .replace(corporateAndPosCitySuffixRegex, "")
+            .replace(trailingIndiaWordRegex, "")
             .replace('_', ' ')
             .replace('*', ' ')
-            .replace(Regex("""\s+"""), " ")
+            .replace(multiWhitespaceRegex, " ")
             .trim(' ', '-', '/', ',', ';', ':', '.')
 
         val sLower = s.lowercase(Locale.ENGLISH)
@@ -1134,7 +1272,7 @@ object IndianSmsEngine {
             return ""
         }
         // Bank internal UPI reversal codes like "UPI 22102026 600100200306 RET A100"
-        if (Regex("""(?i)^upi\s+\d{8}\s+\d{8,}""").containsMatchIn(s)) {
+        if (internalUpiReversalCodeRegex.containsMatchIn(s)) {
             return ""
         }
 
@@ -1170,7 +1308,7 @@ object IndianSmsEngine {
                     else "Cashback"
                 lowerBody.contains("refund") || lowerBody.contains("reversal") || lowerBody.contains("reversed") ||
                     lowerBody.contains("chargeback") ||
-                    Regex("""(?i)\bupi_\d{8}_\d+_(?:ret|cradj|rev)""").containsMatchIn(lowerBody) ->
+                    upiRetCradjRevCodeRegex.containsMatchIn(lowerBody) ->
                     if (cleanMerchant.isNotBlank()) "Refund · $cleanMerchant"
                     else if (isCreditCardHint) "Card Refund / Reversal"
                     else "UPI Reversal / Refund"
@@ -1203,13 +1341,12 @@ object IndianSmsEngine {
             if (token.length >= 2 && token[0].isDigit() && !token[1].isDigit()) {
                 token = "0$token"
             }
-            for (fmt in dateFormatters) {
-                val parsed = runCatching { LocalDate.parse(token, fmt) }.getOrNull()
-                if (parsed != null) {
-                    val daysDiff = kotlin.math.abs(parsed.toEpochDay() - fallbackDate.toEpochDay())
-                    if (daysDiff <= 370L) {
-                        return parsed.toEpochDay()
-                    }
+            val fmt = selectDateFormatter(token) ?: continue
+            val parsed = runCatching { LocalDate.parse(token, fmt) }.getOrNull()
+            if (parsed != null) {
+                val daysDiff = kotlin.math.abs(parsed.toEpochDay() - fallbackDate.toEpochDay())
+                if (daysDiff <= 370L) {
+                    return parsed.toEpochDay()
                 }
             }
         }
@@ -1243,7 +1380,7 @@ object IndianSmsEngine {
             return "ref:${senderCore}:${detectedType}:${amountMinor}:${referenceId.uppercase(Locale.ENGLISH)}"
         }
         val bucket = smsTimestampMillis / 300_000L
-        val compactBody = normalizedBody.lowercase(Locale.ENGLISH).replace(Regex("""\s+"""), " ")
+        val compactBody = normalizedBody.lowercase(Locale.ENGLISH).replace(multiWhitespaceRegex, " ")
         val md = MessageDigest.getInstance("SHA-256")
         val hashHex = md.digest(compactBody.toByteArray(Charsets.UTF_8))
             .take(8)
@@ -1436,17 +1573,25 @@ object IndianSmsEngine {
         rawBody: String,
         categories: List<Category>,
         pastEntries: List<LedgerEntry>,
+        memoryIndex: CounterpartyMemoryIndex? = null,
     ): Long? {
         if (categories.isEmpty()) return null
+        val hasPast = if (memoryIndex != null) !memoryIndex.isEmpty else pastEntries.isNotEmpty()
 
         // 1. Exact UPI VPA / counterparty handle memory from past confirmed SMS entries (handles masked VPAs like "*qr9x@ptys"!)
-        if (rawBody.isNotBlank() && pastEntries.isNotEmpty()) {
+        if (rawBody.isNotBlank() && hasPast) {
             val incomingKey = extractCounterpartyMemoryKey(rawBody, isDebit = true)
             if (incomingKey.isNotEmpty()) {
-                val byHandle = pastEntries.firstOrNull { e ->
-                    e.type == EntryType.EXPENSE &&
-                        e.categoryId != null &&
-                        matchesCounterpartyMemoryKey(e, incomingKey, expectDebit = true)
+                val byHandle = if (memoryIndex != null) {
+                    memoryIndex.debitCandidates(incomingKey).firstOrNull { (_, e) ->
+                        e.type == EntryType.EXPENSE && e.categoryId != null
+                    }?.entry
+                } else {
+                    pastEntries.firstOrNull { e ->
+                        e.type == EntryType.EXPENSE &&
+                            e.categoryId != null &&
+                            matchesCounterpartyMemoryKey(e, incomingKey, expectDebit = true)
+                    }
                 }
                 if (byHandle?.categoryId != null && categories.any { it.id == byHandle.categoryId }) {
                     return byHandle.categoryId
@@ -1456,16 +1601,22 @@ object IndianSmsEngine {
 
         // 2. Merchant / Title history match across manual & SMS entries
         val cleanM = merchant.trim().lowercase(Locale.ENGLISH)
-        if (cleanM.length >= 3) {
-            val historical = pastEntries.firstOrNull { e ->
-                e.type == EntryType.EXPENSE &&
-                    e.categoryId != null &&
-                    (e.merchantOrPerson.equals(cleanM, ignoreCase = true) ||
-                        e.title.equals(cleanM, ignoreCase = true) ||
-                        e.title.contains(cleanM, ignoreCase = true))
+        if (cleanM.length >= 3 && hasPast) {
+            val historicalCatId = if (memoryIndex != null) {
+                memoryIndex.categorizedExpenses.firstOrNull { p ->
+                    p.merchantLower == cleanM || p.titleLower == cleanM || p.titleLower.contains(cleanM)
+                }?.categoryId
+            } else {
+                pastEntries.firstOrNull { e ->
+                    e.type == EntryType.EXPENSE &&
+                        e.categoryId != null &&
+                        (e.merchantOrPerson.equals(cleanM, ignoreCase = true) ||
+                            e.title.equals(cleanM, ignoreCase = true) ||
+                            e.title.contains(cleanM, ignoreCase = true))
+                }?.categoryId
             }
-            if (historical?.categoryId != null && categories.any { it.id == historical.categoryId }) {
-                return historical.categoryId
+            if (historicalCatId != null && categories.any { it.id == historicalCatId }) {
+                return historicalCatId
             }
         }
 
@@ -1497,17 +1648,34 @@ object IndianSmsEngine {
         rawBody: String,
         categories: List<Category>,
         pastEntries: List<LedgerEntry>,
+        memoryIndex: CounterpartyMemoryIndex? = null,
     ): Long? {
         if (categories.isEmpty()) return null
+        val hasPast = if (memoryIndex != null) !memoryIndex.isEmpty else pastEntries.isNotEmpty()
 
-        if (rawBody.isNotBlank() && pastEntries.isNotEmpty()) {
+        if (rawBody.isNotBlank() && hasPast) {
             val creditKey = extractCounterpartyMemoryKey(rawBody, isDebit = false)
             if (creditKey.isNotEmpty()) {
-                val byHandle = pastEntries.firstOrNull { e ->
-                    e.categoryId != null && (
-                        (e.type == EntryType.INCOME && e.incomeStreamId == null && matchesCounterpartyMemoryKey(e, creditKey, expectDebit = false)) ||
-                            (e.type == EntryType.EXPENSE && matchesCounterpartyMemoryKey(e, creditKey, expectDebit = true))
-                        )
+                val byHandle = if (memoryIndex != null) {
+                    val bestCredit = memoryIndex.creditCandidates(creditKey).firstOrNull { (_, e) ->
+                        e.categoryId != null && e.incomeStreamId == null
+                    }
+                    val bestDebit = memoryIndex.debitCandidates(creditKey).firstOrNull { (_, e) ->
+                        e.type == EntryType.EXPENSE && e.categoryId != null
+                    }
+                    when {
+                        bestCredit != null && bestDebit != null ->
+                            if (bestCredit.orderIdx <= bestDebit.orderIdx) bestCredit.entry else bestDebit.entry
+                        bestCredit != null -> bestCredit.entry
+                        else -> bestDebit?.entry
+                    }
+                } else {
+                    pastEntries.firstOrNull { e ->
+                        e.categoryId != null && (
+                            (e.type == EntryType.INCOME && e.incomeStreamId == null && matchesCounterpartyMemoryKey(e, creditKey, expectDebit = false)) ||
+                                (e.type == EntryType.EXPENSE && matchesCounterpartyMemoryKey(e, creditKey, expectDebit = true))
+                            )
+                    }
                 }
                 if (byHandle?.categoryId != null && categories.any { it.id == byHandle.categoryId }) {
                     return byHandle.categoryId
@@ -1517,7 +1685,7 @@ object IndianSmsEngine {
 
         // Also match clean merchant/title words against past Expenses (e.g. "Refund · Amazon" -> "Amazon" -> Shopping)
         val cleanProbe = title
-            .replace(Regex("""(?i)\b(?:card\s+refund|upi\s+reversal|refund|reversal|cashback|card\s+credit)\b"""), " ")
+            .replace(refundProbeStripWordsRegex, " ")
             .replace('·', ' ')
             .trim()
         return suggestCategoryId(
@@ -1526,6 +1694,7 @@ object IndianSmsEngine {
             rawBody = rawBody,
             categories = categories,
             pastEntries = pastEntries,
+            memoryIndex = memoryIndex,
         )
     }
 
@@ -1535,23 +1704,31 @@ object IndianSmsEngine {
         streams: List<IncomeStream>,
         isCreditCardHint: Boolean = false,
         pastEntries: List<LedgerEntry> = emptyList(),
+        memoryIndex: CounterpartyMemoryIndex? = null,
     ): Long? {
         // Credit Card refunds/waivers/cashback reduce card liability and are NEVER an Earned Income Stream.
         if (isCreditCardHint) return null
         // Bank/UPI merchant refunds & reversals restore bank balance without inflating Earned Monthly Income.
         if (isRefundLikeTitle(title) || isRefundOrWaiverBody(rawBody)) return null
         if (streams.isEmpty()) return null
+        val hasPast = if (memoryIndex != null) !memoryIndex.isEmpty else pastEntries.isNotEmpty()
 
         // Strictly same-direction Credit-to-Credit stream memory from past confirmed non-refund Income entries
-        if (rawBody.isNotBlank() && pastEntries.isNotEmpty()) {
+        if (rawBody.isNotBlank() && hasPast) {
             val creditKey = extractCounterpartyMemoryKey(rawBody, isDebit = false)
             if (creditKey.isNotEmpty()) {
-                val byHandle = pastEntries.firstOrNull { e ->
-                    e.type == EntryType.INCOME &&
-                        e.incomeStreamId != null &&
-                        e.categoryId == null &&
-                        !isRefundLikeTitle(e.title) &&
-                        matchesCounterpartyMemoryKey(e, creditKey, expectDebit = false)
+                val byHandle = if (memoryIndex != null) {
+                    memoryIndex.creditCandidates(creditKey).firstOrNull { (_, e) ->
+                        e.incomeStreamId != null && e.categoryId == null && !isRefundLikeTitle(e.title)
+                    }?.entry
+                } else {
+                    pastEntries.firstOrNull { e ->
+                        e.type == EntryType.INCOME &&
+                            e.incomeStreamId != null &&
+                            e.categoryId == null &&
+                            !isRefundLikeTitle(e.title) &&
+                            matchesCounterpartyMemoryKey(e, creditKey, expectDebit = false)
+                    }
                 }
                 if (byHandle?.incomeStreamId != null && streams.any { it.id == byHandle.incomeStreamId }) {
                     return byHandle.incomeStreamId

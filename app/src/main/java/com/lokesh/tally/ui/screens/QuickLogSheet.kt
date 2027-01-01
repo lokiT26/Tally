@@ -56,6 +56,7 @@ import com.lokesh.tally.ui.theme.LocalHapticsEnabled
 import com.lokesh.tally.ui.theme.Palette
 import com.lokesh.tally.ui.theme.tally
 import com.lokesh.tally.util.Dates
+import com.lokesh.tally.util.EntryDraftValidator
 import com.lokesh.tally.util.IndianSmsEngine
 import com.lokesh.tally.util.MoneyFormat
 import com.lokesh.tally.util.ReceiptStorage
@@ -712,10 +713,62 @@ fun QuickLogSheet(
         }
     }
 
-    val loanMissing = activeTopTab == TopTab.EXPENSE &&
-        expenseDraft.isLoanEmi &&
-        selectableLoans.none { it.id == expenseDraft.emiLoanId }
-    val canSave = evaluatedMinor > 0L && !itemsExceedMain && !splitExceedsMain && iouValidationError == null && !loanMissing
+    val fundsById = remember(funds) { funds.associateBy { it.id } }
+    val investmentsById = remember(investments) { investments.associateBy { it.id } }
+    val peopleById = remember(people) { people.associateBy { it.id } }
+    val validLoanIds = remember(selectableLoans) { selectableLoans.map { it.id }.toSet() }
+    val draftValidationError: String? = remember(
+        activeTopTab,
+        currentFlowType,
+        evaluatedMinor,
+        expenseDraft.accountId,
+        expenseDraft.emiLoanId,
+        incomeDraft.accountId,
+        transferDraft.fromAccountId,
+        transferDraft.toAccountId,
+        transferDraft.fundId,
+        transferDraft.personId,
+        transferDraft.newPersonName,
+        investDraft.accountId,
+        investDraft.investmentId,
+        accountsById,
+        fundsById,
+        investmentsById,
+        peopleById,
+        validLoanIds,
+        spec,
+        existing,
+        itemsExceedMain,
+        splitExceedsMain,
+    ) {
+        val accId = when (activeTopTab) {
+            TopTab.EXPENSE -> expenseDraft.accountId
+            TopTab.INCOME -> incomeDraft.accountId
+            TopTab.TRANSFER -> transferDraft.fromAccountId
+            TopTab.INVEST -> investDraft.accountId
+        }
+        EntryDraftValidator.validateDraft(
+            entryType = currentFlowType,
+            amountMinor = evaluatedMinor,
+            accountId = accId,
+            targetAccountId = if (activeTopTab == TopTab.TRANSFER) transferDraft.toAccountId else null,
+            fundId = if (activeTopTab == TopTab.TRANSFER) transferDraft.fundId else null,
+            investmentId = if (activeTopTab == TopTab.INVEST) investDraft.investmentId else null,
+            personId = if (activeTopTab == TopTab.TRANSFER) transferDraft.personId else null,
+            newPersonName = if (activeTopTab == TopTab.TRANSFER) transferDraft.newPersonName else "",
+            emiLoanId = if (activeTopTab == TopTab.EXPENSE) expenseDraft.emiLoanId else null,
+            accountsById = accountsById,
+            fundsById = fundsById,
+            investmentsById = investmentsById,
+            peopleById = peopleById,
+            validLoanIds = validLoanIds,
+            spec = spec,
+            existingEntry = existing,
+            itemsExceedMain = itemsExceedMain,
+            splitExceedsMain = splitExceedsMain,
+        )
+    }
+    val canSave = evaluatedMinor > 0L && draftValidationError == null
 
     fun togglePicker(p: ActivePicker, scrollToBottom: Boolean = false) {
         val next = if (activePicker == p) null else p
@@ -2593,6 +2646,20 @@ fun QuickLogSheet(
                         )
                     }
                 }
+            }
+
+            if (evaluatedMinor > 0L &&
+                draftValidationError != null &&
+                iouValidationError == null &&
+                !itemsExceedMain &&
+                !splitExceedsMain
+            ) {
+                Text(
+                    "⚠ $draftValidationError",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Palette.danger,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
             }
 
             Spacer(Modifier.height(16.dp))

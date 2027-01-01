@@ -181,7 +181,13 @@ object PdfStatementParser {
     private val debitHintRegex = Regex(
         """(?i)\b(?:UPI[\s/]*DR|IMPS[\s/]*DR|NEFT\s*DR|ATM\s*WDL|WITHDRAWAL|CHARGES?|SMS\s+CHA|FEE|AUTOPAY|MANDATE\s*EXECUTE|BILL\s+PAY|DEBIT)\b"""
     )
+    private val multiWhitespaceRegex = Regex("""\s+""")
+    private val holderHonorificPrefixRegex = Regex("""^(?:Mr|Ms|Mrs|Dr)\.?\s+""", RegexOption.IGNORE_CASE)
+    private val ccPrevDueMoneyRegex = Regex("""(?:₹|Rs\.?|INR|C)\s*([\d,]+\.\d{2})""")
+    private val numericSlashDashDateRegex = Regex("""^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$""")
+    private val namedMonthDateRegex = Regex("""^(\d{1,2})[-\s/]+([A-Za-z]{3,9})[-\s/]+(\d{2,4})$""")
 
+    @Synchronized
     fun ensureInitialized(context: Context) {
         if (!PDFBoxResourceLoader.isReady()) {
             PDFBoxResourceLoader.init(context.applicationContext)
@@ -245,16 +251,17 @@ object PdfStatementParser {
             return PdfStatementParseOutcome.ParseError("No readable text found in this PDF.")
         }
 
-        val isCreditCard = detectIsCreditCard(fullText)
-        val ifsc = extractIfsc(fullText, isCreditCard)
-        val institution = detectInstitutionName(fullText, ifsc, isCreditCard)
+        val upperText = fullText.uppercase(Locale.ENGLISH)
+        val isCreditCard = detectIsCreditCard(upperText)
+        val ifsc = extractIfsc(nonEmpty, isCreditCard)
+        val institution = detectInstitutionName(upperText, ifsc, isCreditCard)
         val last4 = extractAccountLast4(fullText, isCreditCard)
         val holderName = extractAccountHolderName(fullText, isCreditCard)
         val (stmtStart, stmtEnd) = extractDateRange(fullText)
 
         if (isCreditCard) {
             val ccSummary = extractCreditCardSummary(nonEmpty, spec)
-            val rows = parseCreditCardRows(rawLines, spec)
+            val rows = parseCreditCardRows(nonEmpty, spec)
             if (rows.isEmpty()) {
                 return PdfStatementParseOutcome.ParseError(
                     "Recognized a credit card statement, but couldn't find any transaction rows."
@@ -289,7 +296,7 @@ object PdfStatementParser {
         }
 
         val bankSummary = extractBankSummary(nonEmpty, spec)
-        val rawRows = parseBankRows(rawLines, spec)
+        val rawRows = parseBankRows(nonEmpty, spec)
         if (rawRows.isEmpty()) {
             return PdfStatementParseOutcome.ParseError(
                 "Could not find transaction rows in this bank statement PDF."
@@ -338,8 +345,7 @@ object PdfStatementParser {
 
     // ---------- Metadata Extraction ----------
 
-    private fun detectIsCreditCard(fullText: String): Boolean {
-        val upper = fullText.uppercase(Locale.ENGLISH)
+    private fun detectIsCreditCard(upper: String): Boolean {
         var score = 0
         if (upper.contains("CREDIT CARD STATEMENT")) score += 3
         if (upper.contains("TOTAL CREDIT LIMIT")) score += 2
@@ -352,10 +358,10 @@ object PdfStatementParser {
         return score >= 2
     }
 
-    private fun extractIfsc(fullText: String, isCreditCard: Boolean): String {
+    private fun extractIfsc(lines: List<String>, isCreditCard: Boolean): String {
         if (isCreditCard) return ""
         // Prefer explicit IFSC label lines over narration counterparty IFSCs
-        val labelLine = fullText.lines().firstOrNull {
+        val labelLine = lines.firstOrNull {
             it.contains("IFSC", ignoreCase = true)
         }
         if (labelLine != null) {
@@ -364,11 +370,10 @@ object PdfStatementParser {
         return ""
     }
 
-    private fun detectInstitutionName(fullText: String, ifsc: String, isCreditCard: Boolean): String {
+    private fun detectInstitutionName(upper: String, ifsc: String, isCreditCard: Boolean): String {
         if (ifsc.length >= 4) {
             ifscToBank[ifsc.take(4)]?.let { return it }
         }
-        val upper = fullText.uppercase(Locale.ENGLISH)
         return when {
             upper.contains("BANK OF MAHARASHTRA") || upper.contains("MAHABANK") -> "Bank of Maharashtra"
             upper.contains("HDFC BANK") -> if (isCreditCard) "HDFC Card" else "HDFC Bank"
@@ -425,9 +430,9 @@ object PdfStatementParser {
     }
 
     private fun cleanHolderName(raw: String): String {
-        return raw.replace(Regex("""\s+"""), " ")
+        return raw.replace(multiWhitespaceRegex, " ")
             .trim()
-            .replace(Regex("""^(?:Mr|Ms|Mrs|Dr)\.?\s+""", RegexOption.IGNORE_CASE), "")
+            .replace(holderHonorificPrefixRegex, "")
             .trim()
     }
 
@@ -527,7 +532,7 @@ object PdfStatementParser {
                         debits = parseMoneyMinor(fm.groupValues[2], spec)
                         totalDue = parseMoneyMinor(fm.groupValues[4], spec)
                         for (j in (i - 1) downTo maxOf(0, i - 3)) {
-                            val pm = Regex("""(?:₹|Rs\.?|INR|C)\s*([\d,]+\.\d{2})""").find(lines[j])
+                            val pm = ccPrevDueMoneyRegex.find(lines[j])
                             if (pm != null) {
                                 prevDues = parseMoneyMinor(pm.groupValues[1], spec)
                                 break
@@ -571,15 +576,18 @@ object PdfStatementParser {
                         upper.contains("IMPORTANT INFORMATION") ||
                         upper.contains("HOW TO READ GST") ||
                         upper.contains("USEFUL LINKS") ||
-                        upper.contains("OFFERS ON YOUR CARD") ||
-                        pageFooterRegex.matches(ln)
+                        upper.contains("OFFERS ON YOUR CARD")
                     )
             ) {
                 inTxnSection = false
                 continue
             }
             if (!inTxnSection) continue
-            if (upper.contains("DATE & TIME") || upper.contains("TRANSACTION DESCRIPTION") || upper.contains("[CKYC ID")) {
+            if (pageFooterRegex.matches(ln) ||
+                upper.contains("DATE & TIME") ||
+                upper.contains("TRANSACTION DESCRIPTION") ||
+                upper.contains("[CKYC ID")
+            ) {
                 continue
             }
 
@@ -602,7 +610,7 @@ object PdfStatementParser {
             val isCredit = plusPrefix || crDrSuffix == "CR"
 
             // Strip HDFC's standalone "EMI" promo tag on normal retail purchases (e.g. "EMI MYNTRABANGALORE")
-            desc = ccEmiPromoPrefixRegex.replace(desc, "").replace(Regex("""\s+"""), " ").trim()
+            desc = ccEmiPromoPrefixRegex.replace(desc, "").replace(multiWhitespaceRegex, " ").trim()
             if (desc.isBlank() || amtMinor <= 0L) continue
 
             val refId = ccRefHashRegex.find(desc)?.groupValues?.get(1)
@@ -637,10 +645,7 @@ object PdfStatementParser {
         val channel: String,
     )
 
-    private fun parseBankRows(rawLines: List<String>, spec: CurrencySpec): List<IntermediateBankRow> {
-        val cleaned = rawLines.map { it.replace('\u00A0', ' ').trim() }
-        val nonEmpty = cleaned.filter { it.isNotEmpty() }
-
+    private fun parseBankRows(nonEmpty: List<String>, spec: CurrencySpec): List<IntermediateBankRow> {
         // Detect serial-numbered table (e.g. Bank of Maharashtra: `1 30/09/2026 ... 50.00 283.91 UPI`)
         val serialAnchorHits = nonEmpty.count { ln ->
             val m = serialAnchorRegex.matchEntire(ln)
@@ -907,7 +912,7 @@ object PdfStatementParser {
 
         // Everything before the first amount token (debit/credit/amount) holds Narration + optional RefNo + optional ValueDate
         val beforeAmounts = tail.substring(0, amountCandidates.first().range.first).trim()
-        val tokens = beforeAmounts.split(Regex("""\s+""")).filter { it.isNotEmpty() }.toMutableList()
+        val tokens = beforeAmounts.split(multiWhitespaceRegex).filter { it.isNotEmpty() }.toMutableList()
 
         // Strip trailing Value Date if present (e.g. HDFC `17/12/26`)
         if (tokens.isNotEmpty() && shortDateTokenRegex.matches(tokens.last())) {
@@ -978,6 +983,31 @@ object PdfStatementParser {
             )
             if (curBal != null) prevBal = curBal
         }
+        if (summary.openingBalanceMinor == null &&
+            rawRows.isNotEmpty() &&
+            rawRows[0].explicitIsCredit == null &&
+            (summary.debitMinor != null || summary.creditMinor != null)
+        ) {
+            val r0 = result[0]
+            if (r0 != null) {
+                val tailRows = result.drop(1).filterNotNull()
+                val tailDebits = tailRows.filter { !it.isCredit }.sumOf { it.amountMinor }
+                val tailCredits = tailRows.filter { it.isCredit }.sumOf { it.amountMinor }
+                fun matchesSummary(asCredit: Boolean): Boolean {
+                    val totalDr = tailDebits + if (!asCredit) r0.amountMinor else 0L
+                    val totalCr = tailCredits + if (asCredit) r0.amountMinor else 0L
+                    return (summary.debitMinor == null || abs(totalDr - summary.debitMinor) <= 2L) &&
+                        (summary.creditMinor == null || abs(totalCr - summary.creditMinor) <= 2L)
+                }
+                val creditFits = matchesSummary(true)
+                val debitFits = matchesSummary(false)
+                if (creditFits && !debitFits) {
+                    result[0] = r0.copy(isCredit = true)
+                } else if (debitFits && !creditFits) {
+                    result[0] = r0.copy(isCredit = false)
+                }
+            }
+        }
         return result.filterNotNull()
     }
 
@@ -1047,7 +1077,7 @@ object PdfStatementParser {
                 }
             }
         }
-        return sb.toString().replace(Regex("""\s+"""), " ").trim()
+        return sb.toString().replace(multiWhitespaceRegex, " ").trim()
     }
 
     internal fun extractBestReferenceId(narration: String, refColumnToken: String): String {
@@ -1072,9 +1102,9 @@ object PdfStatementParser {
     }
 
     internal fun parseDateToEpochDay(raw: String): Long? {
-        val clean = raw.replace(",", " ").replace(Regex("""\s+"""), " ").trim()
+        val clean = raw.replace(",", " ").replace(multiWhitespaceRegex, " ").trim()
         // Numeric: DD/MM/YYYY, DD/MM/YY, DD-MM-YYYY, DD-MM-YY
-        Regex("""^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$""").matchEntire(clean)?.let { m ->
+        numericSlashDashDateRegex.matchEntire(clean)?.let { m ->
             val d = m.groupValues[1].toIntOrNull() ?: return null
             val mo = m.groupValues[2].toIntOrNull() ?: return null
             var y = m.groupValues[3].toIntOrNull() ?: return null
@@ -1082,7 +1112,7 @@ object PdfStatementParser {
             return runCatching { LocalDate.of(y, mo, d).toEpochDay() }.getOrNull()
         }
         // Named month: 15 Dec 2026, 15-Dec-2026, 15-Dec-26
-        Regex("""^(\d{1,2})[-\s/]+([A-Za-z]{3,9})[-\s/]+(\d{2,4})$""").matchEntire(clean)?.let { m ->
+        namedMonthDateRegex.matchEntire(clean)?.let { m ->
             val d = m.groupValues[1].toIntOrNull() ?: return null
             val mo = monthMap[m.groupValues[2].uppercase(Locale.ENGLISH)] ?: return null
             var y = m.groupValues[3].toIntOrNull() ?: return null

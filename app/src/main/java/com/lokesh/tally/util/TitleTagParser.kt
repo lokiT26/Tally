@@ -30,6 +30,7 @@ object TitleTagParser {
         RegexOption.IGNORE_CASE
     )
     private val personSplitRegex = Regex("""\s*(?:,|&|\band\b)\s*""", RegexOption.IGNORE_CASE)
+    private val multiSpaceCollapseRegex = Regex("""\s{2,}""")
     private val nonPlaceRolesLower = setOf("landlord", "employer", "employer payroll", "payroll")
     private val p2pPersonPrefixRegex = Regex(
         """^(?:settled\s+by|got\s+paid\s+back\s+by|repaid|lent\s+to|borrowed\s+from|sent\s+to|transferred\s+to|transfer\s+to|money\s+to|money\s+from|received\s+from|gift\s+for|upi\s+to)\s+(.+)$""",
@@ -172,7 +173,7 @@ object TitleTagParser {
             if (cursor < trimmed.length) {
                 sb.append(trimmed, cursor, trimmed.length)
             }
-            sb.toString().replace(Regex("""\s{2,}"""), " ").trim()
+            sb.toString().replace(multiSpaceCollapseRegex, " ").trim()
         }
 
         val finalPlace = extractedPlace.ifBlank { fallbackMerchant.trim() }

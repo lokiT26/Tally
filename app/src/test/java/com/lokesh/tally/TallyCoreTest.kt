@@ -3455,4 +3455,378 @@ class TallyCoreTest {
             assertFalse("Stream leaked in ${card.id}", card.prompt.contains("Secret Employer"))
         }
     }
+
+    @Test
+    fun phase1_verifiedCorrectnessFixes_allPass() {
+        val spec = CurrencySpec.INR
+        val today = LocalDate.of(2026, 12, 31).toEpochDay()
+
+        // 1. Multi-page Credit Card PDF must NOT truncate Page 2+ transactions on "Page 1 of 3"
+        val multiPageCcText = """
+            DUPLICATE Freedom Credit Card Statement
+            DEMO USER Card No. 489377XXXXXX4321
+            Billing Period 16 Nov, 2026 - 15 Dec, 2026
+            PREVIOUS STATEMENT DUES PAYMENTS/CREDITS RECEIVED PURCHASES/DEBIT FINANCE CHARGES TOTAL AMOUNT DUE
+            C0.00
+            _ C1,000.00 + C1,750.00 + C0.00 = C750.00
+            TOTAL CREDIT LIMIT AVAILABLE CREDIT LIMIT AVAILABLE CASH LIMIT MINIMUM DUE DUE DATE
+            C40,000 C39,250 C16,000
+            Domestic Transactions
+            DATE & TIME TRANSACTION DESCRIPTION REWARDS AMOUNT PI
+            19/11/2026| 09:14 BPPY PYMT AZ0163 (Ref# 123456789012345) + C 1,000.00 l
+            20/11/2026| 11:20 SWIGGYBANGALORE C 500.00 l
+            Page 1 of 2
+            DATE & TIME TRANSACTION DESCRIPTION REWARDS AMOUNT PI
+            22/11/2026| 18:40 AMAZONMUMBAI C 1,250.00 l
+            Rewards Program Points Summary
+            1 1% CP on other spends 12 pts
+        """.trimIndent()
+        val ccOut = PdfStatementParser.parseExtractedStatementText(multiPageCcText)
+        assertTrue("Multi-page CC parse failed: $ccOut", ccOut is PdfStatementParseOutcome.Success)
+        val ccStmt = (ccOut as PdfStatementParseOutcome.Success).statement
+        assertEquals(3, ccStmt.rows.size)
+        assertTrue("Multi-page CC summary should verify", ccStmt.summaryVerified)
+        assertEquals(1_250_00L, ccStmt.rows[2].amountMinor)
+        assertFalse(ccStmt.rows[2].isCredit)
+
+        // 2. Bank statement Row-0 direction back-solved from summary totals when opening balance is omitted
+        val row0BankText = """
+            HDFC BANK Account Statement
+            Account No: 50100123459876
+            From : 01/11/2026 To : 05/11/2026
+            Date Narration Chq./Ref.No. Value Dt Withdrawal Amt. Deposit Amt. Closing Balance
+            01/11/26 NEFT-ACME-PAYROLL 0000111222333 01/11/26 25,000.00 30,000.00
+            02/11/26 UPI-SWIGGY-123456789012 0000123456789012 02/11/26 500.00 29,500.00
+            STATEMENT SUMMARY :-
+            Total Debit Count 1
+            Total Credit Count 1
+            Total Debit Amount 500.00
+            Total Credit Amount 25,000.00
+        """.trimIndent()
+        val bankOut = PdfStatementParser.parseExtractedStatementText(row0BankText)
+        assertTrue("Bank parse failed: $bankOut", bankOut is PdfStatementParseOutcome.Success)
+        val bankStmt = (bankOut as PdfStatementParseOutcome.Success).statement
+        assertEquals(2, bankStmt.rows.size)
+        assertTrue("Row 0 should solve as credit from summary totals", bankStmt.rows[0].isCredit)
+        assertFalse("Row 1 should solve as debit", bankStmt.rows[1].isCredit)
+
+        // 3. Same-RRN opposite-direction reversal / mandate refund leg compatibility
+        val debitLegs = TallyRepository.entryDirectionLegs(EntryType.EXPENSE, 1L, null)
+        val creditRefundLegs = TallyRepository.entryDirectionLegs(EntryType.INCOME, 1L, null)
+        val transferLegs = TallyRepository.entryDirectionLegs(EntryType.ACCOUNT_TRANSFER, 1L, 2L)
+        assertFalse(TallyRepository.sharesCompatibleDirectionLeg(debitLegs, creditRefundLegs))
+        assertTrue(TallyRepository.sharesCompatibleDirectionLeg(debitLegs, debitLegs))
+        assertTrue(TallyRepository.sharesCompatibleDirectionLeg(debitLegs, transferLegs))
+        assertTrue(TallyRepository.sharesCompatibleDirectionLeg(TallyRepository.entryDirectionLegs(EntryType.INCOME, 2L, null), transferLegs))
+
+        // 4. namesMatchSelf: reject 1-token matches against merchants/peers while preserving 20-char truncation
+        assertFalse(StatementImportEngine.namesMatchSelf("LOKESH MEDICALS", "", "Lokesh"))
+        assertFalse(StatementImportEngine.namesMatchSelf("LOKESH SHARMA", "", "Lokesh"))
+        assertFalse(StatementImportEngine.namesMatchSelf("LOKESH", "MR LOKESH PATIL", "Lokesh"))
+        assertTrue(StatementImportEngine.namesMatchSelf("MR AARAV RAJESH KUL", "MR AARAV RAJESH KULKARNI", "Aarav"))
+        assertTrue(StatementImportEngine.namesMatchSelf("LOKESH", "", "Lokesh"))
+
+        // 5. EntryDraftValidator entity guards + edit-safe fund release + chronological batch IOU validation
+        val acc1 = Account(id = 1L, name = "HDFC Bank", kind = AccountKind.BANK, cachedBalanceMinor = 50_000_00L)
+        val acc2 = Account(id = 2L, name = "SBI Bank", kind = AccountKind.BANK, cachedBalanceMinor = 10_000_00L)
+        val card1 = Account(id = 3L, name = "HDFC Card", kind = AccountKind.CREDIT_CARD, creditLimitMinor = 50_000_00L)
+        val fund1 = VirtualFund(id = 10L, name = "Travel", allocatedMinor = 1_000_00L)
+        val inv1 = Investment(id = 20L, name = "Nifty 50", assetClass = AssetClass.MUTUAL_FUND)
+        val p1 = Person(id = 30L, name = "Aman", netBalanceMinor = 0L)
+        val accMap = listOf(acc1, acc2, card1).associateBy { it.id }
+        val fundMap = mapOf(fund1.id to fund1)
+        val invMap = mapOf(inv1.id to inv1)
+        val pplMap = mapOf(p1.id to p1)
+
+        assertNotNull(
+            com.lokesh.tally.util.EntryDraftValidator.validateDraft(
+                EntryType.ACCOUNT_TRANSFER, 500_00L, 1L, null, null, null, null, "", null,
+                accMap, fundMap, invMap, pplMap, emptySet(), spec
+            )
+        )
+        assertNotNull(
+            com.lokesh.tally.util.EntryDraftValidator.validateDraft(
+                EntryType.ACCOUNT_TRANSFER, 500_00L, 1L, 1L, null, null, null, "", null,
+                accMap, fundMap, invMap, pplMap, emptySet(), spec
+            )
+        )
+        assertNotNull(
+            com.lokesh.tally.util.EntryDraftValidator.validateDraft(
+                EntryType.CARD_BILL_PAYMENT, 500_00L, 1L, 2L, null, null, null, "", null,
+                accMap, fundMap, invMap, pplMap, emptySet(), spec
+            )
+        )
+        assertNull(
+            com.lokesh.tally.util.EntryDraftValidator.validateDraft(
+                EntryType.CARD_BILL_PAYMENT, 500_00L, 1L, 3L, null, null, null, "", null,
+                accMap, fundMap, invMap, pplMap, emptySet(), spec
+            )
+        )
+        assertNotNull(
+            com.lokesh.tally.util.EntryDraftValidator.validateDraft(
+                EntryType.INVEST_BUY, 500_00L, 1L, null, null, null, null, "", null,
+                accMap, fundMap, invMap, pplMap, emptySet(), spec
+            )
+        )
+        assertNotNull(
+            com.lokesh.tally.util.EntryDraftValidator.validateDraft(
+                EntryType.FUND_RELEASE, 1_500_00L, null, null, 10L, null, null, "", null,
+                accMap, fundMap, invMap, pplMap, emptySet(), spec
+            )
+        )
+        assertNull(
+            com.lokesh.tally.util.EntryDraftValidator.validateDraft(
+                EntryType.FUND_RELEASE, 1_500_00L, null, null, 10L, null, null, "", null,
+                accMap, fundMap, invMap, pplMap, emptySet(), spec,
+                existingEntry = LedgerEntry(
+                    id = 99L, type = EntryType.FUND_RELEASE, amountMinor = 600_00L,
+                    baseAmountMinor = 600_00L, title = "Release", epochDay = today, virtualFundId = 10L
+                )
+            )
+        )
+        assertNotNull(
+            com.lokesh.tally.util.EntryDraftValidator.validateDraft(
+                EntryType.IOU_LEND, 500_00L, 1L, null, null, null, null, "", null,
+                accMap, fundMap, invMap, pplMap, emptySet(), spec
+            )
+        )
+        assertNull(
+            com.lokesh.tally.util.EntryDraftValidator.validateDraft(
+                EntryType.IOU_LEND, 500_00L, 1L, null, null, null, null, "Riya", null,
+                accMap, fundMap, invMap, pplMap, emptySet(), spec
+            )
+        )
+
+        // Structural guard on committed entry
+        assertFalse(
+            com.lokesh.tally.util.EntryDraftValidator.isCommittedEntryStructurallyValid(
+                LedgerEntry(type = EntryType.ACCOUNT_TRANSFER, amountMinor = 100_00L, baseAmountMinor = 100_00L, title = "Bad", epochDay = today, accountId = 1L, targetAccountId = null)
+            )
+        )
+        assertTrue(
+            com.lokesh.tally.util.EntryDraftValidator.isCommittedEntryStructurallyValid(
+                LedgerEntry(type = EntryType.INVEST_BUY, amountMinor = 100_00L, baseAmountMinor = 100_00L, title = "SIP", epochDay = today, accountId = 1L, investmentId = 20L)
+            )
+        )
+
+        // Chronological batch validation: Borrow 1000 -> Repay 600 (OK) -> Repay 500 (REJECT: only 400 remaining!)
+        val borrowItem = PendingSmsItem(
+            id = 1L, externalKey = "b1", sender = "HDFC", rawBody = "", smsTimestampMillis = 1000L,
+            epochDay = today, detectedType = EntryType.IOU_BORROW, amountMinor = 1_000_00L,
+            matchedAccountId = 1L, suggestedPersonId = 30L, suggestedTitle = "Borrow",
+        )
+        val repay1 = borrowItem.copy(id = 2L, externalKey = "r1", smsTimestampMillis = 2000L, detectedType = EntryType.IOU_SETTLE_OUT, amountMinor = 600_00L)
+        val repay2 = borrowItem.copy(id = 3L, externalKey = "r2", smsTimestampMillis = 3000L, detectedType = EntryType.IOU_SETTLE_OUT, amountMinor = 500_00L)
+        val validSms = com.lokesh.tally.util.EntryDraftValidator.filterValidPendingSmsBatch(
+            listOf(repay2, borrowItem, repay1), pplMap, spec
+        )
+        assertEquals(listOf(1L, 2L), validSms.map { it.id })
+
+        // Same check on statement rows
+        val stmtRows = listOf(
+            PreparedStatementRow(
+                rowIndex = 0,
+                rawRow = RawStatementRow(0, today, null, "b", "", 1_000_00L, isCredit = true),
+                selected = true,
+                detectedType = EntryType.IOU_BORROW,
+                suggestedTitle = "Borrow",
+                cleanCounterparty = "",
+                referenceId = "",
+                accountId = 1L,
+                suggestedPersonId = 30L,
+            ),
+            PreparedStatementRow(
+                rowIndex = 1,
+                rawRow = RawStatementRow(1, today, null, "r1", "", 600_00L, isCredit = false),
+                selected = true,
+                detectedType = EntryType.IOU_SETTLE_OUT,
+                suggestedTitle = "Repay 1",
+                cleanCounterparty = "",
+                referenceId = "",
+                accountId = 1L,
+                suggestedPersonId = 30L,
+            ),
+            PreparedStatementRow(
+                rowIndex = 2,
+                rawRow = RawStatementRow(2, today, null, "r2", "", 500_00L, isCredit = false),
+                selected = true,
+                detectedType = EntryType.IOU_SETTLE_OUT,
+                suggestedTitle = "Repay 2",
+                cleanCounterparty = "",
+                referenceId = "",
+                accountId = 1L,
+                suggestedPersonId = 30L,
+            ),
+        )
+        val validStmt = com.lokesh.tally.util.EntryDraftValidator.filterValidStatementRowBatch(stmtRows, pplMap, spec)
+        assertEquals(listOf(0, 1), validStmt.map { it.rawRow.rowIndex })
+
+        // 6. saveEmiLoan pre-reconcile paidMonths (Trap #2):
+        //    id == 0L keeps initialPaidMonths (delta == 0 -> nextDue unchanged);
+        //    id != 0L keeps DB prev.paidMonths (delta == +2 -> nextDue shifts +2 months).
+        val newLoan = EmiLoan(id = 0L, title = "Phone", principalMinor = 60_000_00L, remainingPrincipalMinor = 40_000_00L, monthlyInstallmentMinor = 5_000_00L, totalMonths = 12, initialPaidMonths = 4, paidMonths = 0, nextDueEpochDay = today + 15L)
+        assertEquals(4, TallyRepository.resolvePreReconcileLoanPaidMonths(newLoan, existingInDb = null))
+        val prevLoan = newLoan.copy(id = 7L, initialPaidMonths = 2, paidMonths = 2)
+        val editedLoan = prevLoan.copy(initialPaidMonths = 4)
+        assertEquals(2, TallyRepository.resolvePreReconcileLoanPaidMonths(editedLoan, existingInDb = prevLoan))
+
+        // 7. EXIF orientation transform mapping (framework android.media.ExifInterface constants)
+        assertEquals(90f to false, com.lokesh.tally.util.ReceiptStorage.exifOrientationTransform(android.media.ExifInterface.ORIENTATION_ROTATE_90))
+        assertEquals(180f to false, com.lokesh.tally.util.ReceiptStorage.exifOrientationTransform(android.media.ExifInterface.ORIENTATION_ROTATE_180))
+        assertEquals(270f to false, com.lokesh.tally.util.ReceiptStorage.exifOrientationTransform(android.media.ExifInterface.ORIENTATION_ROTATE_270))
+        assertEquals(0f to true, com.lokesh.tally.util.ReceiptStorage.exifOrientationTransform(android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL))
+        assertEquals(180f to true, com.lokesh.tally.util.ReceiptStorage.exifOrientationTransform(android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL))
+        assertEquals(90f to true, com.lokesh.tally.util.ReceiptStorage.exifOrientationTransform(android.media.ExifInterface.ORIENTATION_TRANSPOSE))
+        assertEquals(270f to true, com.lokesh.tally.util.ReceiptStorage.exifOrientationTransform(android.media.ExifInterface.ORIENTATION_TRANSVERSE))
+        assertEquals(0f to false, com.lokesh.tally.util.ReceiptStorage.exifOrientationTransform(android.media.ExifInterface.ORIENTATION_NORMAL))
+    }
+
+    @Test
+    fun phase2_regexIndexDedupAndExactMoneyOptimizations_allPass() {
+        val spec = CurrencySpec.INR
+        val today = LocalDate.of(2026, 12, 31).toEpochDay()
+        val ts = 1_798_700_000_000L
+
+        // 1. CounterpartyMemoryIndex parity across all 5 lookup helpers (incl. newest archived INVEST_BUY fallback & refund VPA tie-breaking)
+        val cats = listOf(
+            Category(id = 1L, name = "Food & Dining"),
+            Category(id = 2L, name = "Groceries"),
+            Category(id = 3L, name = "Shopping"),
+        )
+        val streams = listOf(
+            IncomeStream(id = 10L, name = "Primary Salary"),
+            IncomeStream(id = 11L, name = "Freelance & Side"),
+        )
+        val pastEntriesNewestFirst = listOf(
+            // Newest: archived investment buy on *qr9x@ptys (should be skipped in recallHistoricalDebit)
+            LedgerEntry(
+                id = 105L, type = EntryType.INVEST_BUY, amountMinor = 1_000_00L, baseAmountMinor = 1_000_00L,
+                title = "Old SIP", epochDay = today - 1, accountId = 1L, investmentId = 999L,
+                rawSms = "Sender: VM-HDFCBK-S\nSent Rs.1000.00 from HDFC Bank A/c *5500 to *qr9x@ptys on 30/12/26. Ref 636500000001",
+            ),
+            // Older: active EXPENSE on *qr9x@ptys -> Groceries
+            LedgerEntry(
+                id = 104L, type = EntryType.EXPENSE, amountMinor = 250_00L, baseAmountMinor = 250_00L,
+                title = "Corner Kirana", epochDay = today - 2, accountId = 1L, categoryId = 2L,
+                rawSms = "Sender: VM-HDFCBK-S\nSent Rs.250.00 from HDFC Bank A/c *5500 to *qr9x@ptys on 29/12/26. Ref 636500000002",
+            ),
+            // Refund from amazonrefund@ybl -> Shopping (newer than debit below, verifies orderIdx tie-breaking)
+            LedgerEntry(
+                id = 103L, type = EntryType.INCOME, amountMinor = 300_00L, baseAmountMinor = 300_00L,
+                title = "Refund · Amazon", epochDay = today - 3, accountId = 1L, categoryId = 3L, incomeStreamId = null,
+                rawSms = "Sender: AX-HDFCBK-S\nRs.300.00 credited to A/c *5500 from amazonrefund@ybl on 28/12/26. Ref 636500000003",
+            ),
+            // Non-refund income from acme.payroll@icici -> Primary Salary
+            LedgerEntry(
+                id = 102L, type = EntryType.INCOME, amountMinor = 50_000_00L, baseAmountMinor = 50_000_00L,
+                title = "Acme Monthly Pay", epochDay = today - 4, accountId = 1L, incomeStreamId = 10L,
+                rawSms = "Sender: AX-HDFCBK-S\nRs.50000.00 credited to A/c *5500 from acme.payroll@icici on 27/12/26. Ref 636500000004",
+            ),
+            // Expense with merchantOrPerson tag (no rawSms) -> Food
+            LedgerEntry(
+                id = 101L, type = EntryType.EXPENSE, amountMinor = 420_00L, baseAmountMinor = 420_00L,
+                title = "Bistro Lunch", merchantOrPerson = "ChaiPoint", epochDay = today - 5, accountId = 1L, categoryId = 1L,
+            ),
+        )
+        val memIdx = IndianSmsEngine.buildCounterpartyMemoryIndex(pastEntriesNewestFirst)
+
+        val incomingDebit = IndianSmsEngine.parse(
+            "VM-HDFCBK-S",
+            "Sent Rs.180.00 from HDFC Bank A/c *5500 to *qr9x@ptys on 31/12/26. Ref 636599999991",
+            ts,
+        )!!
+        assertEquals(
+            IndianSmsEngine.recallHistoricalDebit(incomingDebit, pastEntriesNewestFirst, cats, setOf(1L), emptySet()),
+            IndianSmsEngine.recallHistoricalDebit(incomingDebit, pastEntriesNewestFirst, cats, setOf(1L), emptySet(), memoryIndex = memIdx),
+        )
+        assertEquals(
+            IndianSmsEngine.suggestCategoryId(incomingDebit.merchant, incomingDebit.suggestedTitle, incomingDebit.rawBody, cats, pastEntriesNewestFirst),
+            IndianSmsEngine.suggestCategoryId(incomingDebit.merchant, incomingDebit.suggestedTitle, incomingDebit.rawBody, cats, pastEntriesNewestFirst, memoryIndex = memIdx),
+        )
+
+        val incomingRefund = IndianSmsEngine.parse(
+            "AX-HDFCBK-S",
+            "Rs.150.00 credited to A/c *5500 from amazonrefund@ybl on 31/12/26. Ref 636599999992",
+            ts,
+        )!!
+        assertEquals(
+            IndianSmsEngine.suggestRefundCategoryId(incomingRefund.merchant, incomingRefund.suggestedTitle, incomingRefund.rawBody, cats, pastEntriesNewestFirst),
+            IndianSmsEngine.suggestRefundCategoryId(incomingRefund.merchant, incomingRefund.suggestedTitle, incomingRefund.rawBody, cats, pastEntriesNewestFirst, memoryIndex = memIdx),
+        )
+
+        val incomingIncome = IndianSmsEngine.parse(
+            "AX-HDFCBK-S",
+            "Rs.50000.00 credited to A/c *5500 from acme.payroll@icici on 31/12/26. Ref 636599999993",
+            ts,
+        )!!
+        assertEquals(
+            IndianSmsEngine.suggestHistoricalIncomeTitle(incomingIncome, pastEntriesNewestFirst),
+            IndianSmsEngine.suggestHistoricalIncomeTitle(incomingIncome, pastEntriesNewestFirst, memoryIndex = memIdx),
+        )
+        assertEquals(
+            IndianSmsEngine.suggestIncomeStreamId(incomingIncome.suggestedTitle, incomingIncome.rawBody, streams, false, pastEntriesNewestFirst),
+            IndianSmsEngine.suggestIncomeStreamId(incomingIncome.suggestedTitle, incomingIncome.rawBody, streams, false, pastEntriesNewestFirst, memoryIndex = memIdx),
+        )
+
+        // 2. Priority SMS duplicate warning: RRN-less item #1 must NOT steal confirmed entry from exact-RRN item #2
+        val confirmedEntry = LedgerEntry(
+            id = 50L, type = EntryType.EXPENSE, amountMinor = 500_00L, baseAmountMinor = 500_00L,
+            title = "Swiggy Order", epochDay = today, accountId = 1L, referenceId = "699887766554",
+        )
+        val pendingNoRef = PendingSmsItem(
+            id = 1L, externalKey = "k1", sender = "HDFC", rawBody = "", smsTimestampMillis = ts,
+            epochDay = today, detectedType = EntryType.EXPENSE, amountMinor = 500_00L,
+            matchedAccountId = 1L, suggestedTitle = "Cash/Other", referenceId = "",
+        )
+        val pendingExactRef = pendingNoRef.copy(id = 2L, externalKey = "k2", referenceId = "UPI699887766554")
+        val dupMap = TallyRepository.computePendingSmsDuplicateWarnings(listOf(pendingNoRef, pendingExactRef), listOf(confirmedEntry))
+        assertNull("RRN-less item should NOT steal exact-RRN confirmed entry", dupMap[1L])
+        assertEquals("Swiggy Order", dupMap[2L])
+
+        // 3. MoneyFormat exact Long precision + groupDigits CharArray + live ExpressionParser preserved
+        assertEquals("1,23,45,678", MoneyFormat.groupDigits(12_345_678L, GroupingStyle.INDIAN))
+        assertEquals("12,345,678", MoneyFormat.groupDigits(12_345_678L, GroupingStyle.INTERNATIONAL))
+        assertEquals(99_999_999_999_99L, MoneyFormat.parseInputToMinor("99,999,999,999.99", spec))
+        assertEquals(50L, MoneyFormat.parseInputToMinor(".50", spec))
+        assertEquals(500_00L, MoneyFormat.parseInputToMinor("500.", spec))
+        assertEquals(12_35L, MoneyFormat.parseInputToMinor("12.345", spec))
+        assertEquals(1250L, MoneyFormat.parseInputToMinor("1,250", CurrencySpec.byCode("JPY")))
+        assertNull(MoneyFormat.parseInputToMinor("9999999999999999", spec))
+        assertNull(MoneyFormat.parseInputToMinor(".", spec))
+        assertEquals(500_00L, MoneyFormat.evaluateExpressionToMinor("500 / -", spec))
+        assertEquals(150_00L, MoneyFormat.evaluateExpressionToMinor("100 + (50", spec))
+
+        // 4. IndianSmsEngine delimiter-dispatched date parsing across all 13 formats + 16-digit bare number guard
+        val expectedDay = LocalDate.of(2026, 12, 15).toEpochDay()
+        val refTs = java.time.LocalDate.of(2026, 12, 16)
+            .atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val dateSamples = listOf(
+            "2026-12-15", "15-12-26", "15-12-2026", "15/12/26", "15/12/2026",
+            "15-Dec-26", "15-Dec-2026", "15/Dec/26", "15/Dec/2026",
+            "15 Dec 26", "15 Dec 2026", "15Dec26", "15Dec2026",
+        )
+        for (ds in dateSamples) {
+            val sms = IndianSmsEngine.parse(
+                "AX-HDFCBK-S",
+                "Rs.250.00 debited from A/c *5500 on $ds to Swiggy. Ref 635012345678",
+                refTs,
+            )
+            assertNotNull("Failed to parse SMS with date $ds", sms)
+            assertEquals("Wrong epochDay for date $ds", expectedDay, sms!!.epochDay)
+        }
+        assertNull(
+            IndianSmsEngine.parse(
+                "AX-HDFCBK-S",
+                "Card A/c *5500 debited by 12345678901234567 on 15/12/26",
+                refTs,
+            )
+        )
+
+        // 5. HourlyWorth integer-division tenths formatting
+        assertEquals("0 hrs", HourlyWorth.formatSpendInHours(0L, 500_00L))
+        assertEquals("<0.1 hrs", HourlyWorth.formatSpendInHours(10_00L, 500_00L))
+        assertEquals("1 hr", HourlyWorth.formatSpendInHours(500_00L, 500_00L))
+        assertEquals("2 hrs", HourlyWorth.formatSpendInHours(1_000_00L, 500_00L))
+        assertEquals("1.4 hrs", HourlyWorth.formatSpendInHours(700_00L, 500_00L))
+    }
 }

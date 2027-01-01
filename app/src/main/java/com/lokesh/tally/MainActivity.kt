@@ -503,6 +503,7 @@ private fun TallyRootApp(
                             entry = LedgerEntry(
                                 type = if (isAlloc) EntryType.FUND_ALLOCATION else EntryType.FUND_RELEASE,
                                 amountMinor = amt,
+                                currencyCode = s.currencyCode,
                                 title = if (isAlloc) "Allocated to ${fund.name}" else "Released from ${fund.name}",
                                 epochDay = com.lokesh.tally.util.Dates.todayEpochDay(),
                                 timeMinutes = com.lokesh.tally.util.Dates.nowMinutes(),

@@ -582,6 +582,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
 
         val isNewEntry = resolvedEntry.id == 0L
         val savedId = repo.saveEntry(resolvedEntry, items, resolvedSplits)
+        if (savedId <= 0L) return@launch
         repo.settings.setLastAccountForFlow(resolvedEntry.type, resolvedEntry.accountId)
         onSavedWithId?.invoke(savedId)
 
@@ -943,8 +944,32 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         statementImportState.value = StatementImportUiState(isLoading = true, fileName = cleanName)
         val app = getApplication<Application>()
         val spec = settings.value?.currencySpec ?: CurrencySpec.INR
+        val maxPdfBytes = 25 * 1024 * 1024
+        var exceededLimit = false
         val bytes = withContext(Dispatchers.IO) {
-            runCatching { app.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+            runCatching {
+                app.contentResolver.openInputStream(uri)?.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > maxPdfBytes) {
+                            exceededLimit = true
+                            return@use null
+                        }
+                        out.write(buf, 0, read)
+                    }
+                    out.toByteArray()
+                }
+            }.getOrNull()
+        }
+        if (exceededLimit) {
+            statementImportState.value = StatementImportUiState()
+            onError("Selected PDF exceeds 25 MB limit")
+            return@launch
         }
         if (bytes == null || bytes.isEmpty()) {
             statementImportState.value = StatementImportUiState()
@@ -1259,22 +1284,23 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
-        val refreshedRows = withContext(Dispatchers.Default) {
-            StatementImportEngine.refreshDraftDuplicates(
+        val (refreshedRows, balanceCheck) = withContext(Dispatchers.Default) {
+            val rows = StatementImportEngine.refreshDraftDuplicates(
                 draftRows = sanitizedRows,
                 statementAccountId = matchedAccId,
                 isCardStatement = isCard,
                 activeCards = activeCards,
                 existingEntries = rawExisting,
             )
-        }
-        val balanceCheck = matchedAcc?.let {
-            StatementImportEngine.computeBalanceCheck(
-                statement = draft.prepared.statement,
-                targetAccount = it,
-                rows = refreshedRows,
-                existingEntries = rawExisting,
-            )
+            val check = matchedAcc?.let {
+                StatementImportEngine.computeBalanceCheck(
+                    statement = draft.prepared.statement,
+                    targetAccount = it,
+                    rows = rows,
+                    existingEntries = rawExisting,
+                )
+            }
+            rows to check
         }
         val refreshedPrepared = draft.prepared.copy(
             matchedAccountId = matchedAccId,

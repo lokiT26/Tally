@@ -3,6 +3,8 @@ package com.lokesh.tally.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
@@ -37,8 +39,28 @@ object ReceiptStorage {
         return file to uri
     }
 
+    internal fun exifOrientationTransform(orientation: Int): Pair<Float, Boolean> = when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> 90f to false
+        ExifInterface.ORIENTATION_ROTATE_180 -> 180f to false
+        ExifInterface.ORIENTATION_ROTATE_270 -> 270f to false
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> 0f to true
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180f to true
+        ExifInterface.ORIENTATION_TRANSPOSE -> 90f to true
+        ExifInterface.ORIENTATION_TRANSVERSE -> 270f to true
+        else -> 0f to false
+    }
+
     suspend fun importAndCompressWebP(context: Context, sourceUri: Uri): String? = withContext(Dispatchers.IO) {
         runCatching {
+            val exifOrientation = runCatching {
+                context.contentResolver.openInputStream(sourceUri)?.use { inp ->
+                    ExifInterface(inp).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                }
+            }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
             val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(sourceUri)?.use {
                 BitmapFactory.decodeStream(it, null, boundsOpts)
@@ -66,6 +88,17 @@ object ReceiptStorage {
                 }
             } else decoded
 
+            val (rotateDegrees, flipHorizontal) = exifOrientationTransform(exifOrientation)
+            val oriented = if (rotateDegrees != 0f || flipHorizontal) {
+                val matrix = Matrix().apply {
+                    if (flipHorizontal) postScale(-1f, 1f)
+                    if (rotateDegrees != 0f) postRotate(rotateDegrees)
+                }
+                Bitmap.createBitmap(scaled, 0, 0, scaled.width, scaled.height, matrix, true).also {
+                    if (it !== scaled) scaled.recycle()
+                }
+            } else scaled
+
             val fileName = "rcpt_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.webp"
             val outFile = File(receiptsDir(context), fileName)
             FileOutputStream(outFile).use { out ->
@@ -75,9 +108,9 @@ object ReceiptStorage {
                 } else {
                     Bitmap.CompressFormat.WEBP
                 }
-                scaled.compress(fmt, 76, out)
+                oriented.compress(fmt, 76, out)
             }
-            scaled.recycle()
+            oriented.recycle()
             fileName
         }.getOrNull()
     }

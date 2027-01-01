@@ -191,6 +191,9 @@ interface TallyDao {
     @Query("SELECT COUNT(*) FROM ledger_entries WHERE referenceId != '' AND referenceId = :refId")
     suspend fun countByReferenceId(refId: String): Int
 
+    @Query("SELECT * FROM ledger_entries WHERE referenceId != '' AND referenceId = :refId")
+    suspend fun findEntriesByReferenceId(refId: String): List<LedgerEntry>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertEntry(entry: LedgerEntry): Long
 
@@ -296,11 +299,15 @@ interface TallyDao {
     @Query("UPDATE pending_sms_items SET status = :status WHERE id IN (:ids)")
     suspend fun updatePendingSmsStatusByIds(ids: List<Long>, status: String)
 
-    @Query("UPDATE pending_sms_items SET matchedAccountId = :accountId WHERE status = 'PENDING' AND matchedAccountId IS NULL AND accountLast4 = :last4")
-    suspend fun assignAccountToUnmatchedPendingSms(last4: String, accountId: Long)
+    @Query("UPDATE pending_sms_items SET matchedAccountId = :accountId WHERE status = 'PENDING' AND matchedAccountId IS NULL AND accountLast4 = :last4 AND isCreditCardHint = :isCreditCard")
+    suspend fun assignAccountToUnmatchedPendingSms(last4: String, accountId: Long, isCreditCard: Boolean)
 
-    @Query("UPDATE pending_sms_items SET matchedTargetAccountId = :accountId WHERE status = 'PENDING' AND matchedTargetAccountId IS NULL AND targetAccountLast4 = :last4")
-    suspend fun assignTargetAccountToUnmatchedPendingSms(last4: String, accountId: Long)
+    @Query(
+        "UPDATE pending_sms_items SET matchedTargetAccountId = :accountId " +
+            "WHERE status = 'PENDING' AND matchedTargetAccountId IS NULL AND targetAccountLast4 = :last4 " +
+            "AND ((:isCreditCard = 1 AND detectedType = 'CARD_BILL_PAYMENT') OR (:isCreditCard = 0 AND detectedType = 'ACCOUNT_TRANSFER'))"
+    )
+    suspend fun assignTargetAccountToUnmatchedPendingSms(last4: String, accountId: Long, isCreditCard: Boolean)
 
     @Query("DELETE FROM pending_sms_items")
     suspend fun clearAllPendingSmsItems()
