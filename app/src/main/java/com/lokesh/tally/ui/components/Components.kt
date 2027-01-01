@@ -417,9 +417,11 @@ fun SwipeableEntryCard(
         scope.launch { offsetX.snapTo(next) }
     }
 
+    val showDeleteBg by remember(item.entry.id) { derivedStateOf { offsetX.value < -2f } }
+
     Box(modifier.fillMaxWidth()) {
-        val dx = offsetX.value
-        if (dx < -2f) {
+        if (showDeleteBg) {
+            val dx = offsetX.value
             val progress = (-dx / -deleteRevealPx).coerceIn(0f, 1f)
             Box(
                 Modifier
@@ -856,7 +858,15 @@ fun ReceiptPhotoDialog(relativePath: String, onDismiss: () -> Unit) {
     LaunchedEffect(relativePath) {
         bitmap = withContext(Dispatchers.IO) {
             val file = ReceiptStorage.resolveFile(context, relativePath) ?: return@withContext null
-            BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            var sampleSize = 1
+            while (maxDim > 0 && (maxDim / sampleSize) > 2048) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            BitmapFactory.decodeFile(file.absolutePath, decodeOpts)?.asImageBitmap()
         }
     }
 
@@ -911,6 +921,8 @@ fun ReceiptPhotoDialog(relativePath: String, onDismiss: () -> Unit) {
 fun AppLockScreen(
     mode: Int,
     expectedPinHash: String,
+    pinSalt: String = "",
+    onMigrateLegacyPin: (String) -> Unit = {},
     onUnlocked: () -> Unit,
 ) {
     val t = tally
@@ -919,6 +931,21 @@ fun AppLockScreen(
     val hapticsOn = LocalHapticsEnabled.current
     var enteredPin by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var failedAttempts by rememberSaveable { mutableIntStateOf(0) }
+    var lockoutUntilMillis by rememberSaveable { mutableLongStateOf(0L) }
+    var remainingCooldownSec by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(lockoutUntilMillis) {
+        while (true) {
+            val remMs = lockoutUntilMillis - System.currentTimeMillis()
+            if (remMs <= 0L) {
+                remainingCooldownSec = 0
+                break
+            }
+            remainingCooldownSec = ((remMs + 999L) / 1000L).toInt()
+            kotlinx.coroutines.delay(500L)
+        }
+    }
 
     val credLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         if (res.resultCode == android.app.Activity.RESULT_OK) {
@@ -974,9 +1001,14 @@ fun AppLockScreen(
                 color = t.textMuted
             )
 
-            if (errorMsg != null) {
+            val statusText = if (remainingCooldownSec > 0) {
+                "Too many attempts. Try again in ${remainingCooldownSec}s"
+            } else {
+                errorMsg
+            }
+            if (statusText != null) {
                 Spacer(Modifier.height(10.dp))
-                Text(errorMsg!!, style = MaterialTheme.typography.labelLarge, color = Palette.danger)
+                Text(statusText, style = MaterialTheme.typography.labelLarge, color = Palette.danger)
             }
 
             if (mode == AppLockMode.PIN) {
@@ -1001,12 +1033,13 @@ fun AppLockScreen(
                                 if (key.isEmpty()) {
                                     Spacer(Modifier.size(68.dp))
                                 } else {
+                                    val keypadEnabled = remainingCooldownSec <= 0
                                     Box(
                                         Modifier
                                             .size(68.dp)
                                             .clip(CircleShape)
-                                            .background(t.card)
-                                            .clickable {
+                                            .background(if (keypadEnabled) t.card else t.cardAlt)
+                                            .clickable(enabled = keypadEnabled) {
                                                 if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 errorMsg = null
                                                 if (key == "⌫") {
@@ -1015,11 +1048,24 @@ fun AppLockScreen(
                                                     val next = enteredPin + key
                                                     enteredPin = next
                                                     if (next.length == 4) {
-                                                        if (SettingsStore.hashPin(next) == expectedPinHash) {
+                                                        if (SettingsStore.verifyPin(next, expectedPinHash, pinSalt)) {
+                                                            failedAttempts = 0
+                                                            lockoutUntilMillis = 0L
+                                                            if (SettingsStore.needsPinSaltMigration(pinSalt)) {
+                                                                onMigrateLegacyPin(next)
+                                                            }
                                                             onUnlocked()
                                                         } else {
                                                             if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                            errorMsg = "Incorrect PIN"
+                                                            failedAttempts++
+                                                            val cooldownSec = SettingsStore.computePinCooldownSeconds(failedAttempts)
+                                                            if (cooldownSec > 0) {
+                                                                lockoutUntilMillis = System.currentTimeMillis() + cooldownSec * 1000L
+                                                                remainingCooldownSec = cooldownSec
+                                                                errorMsg = null
+                                                            } else {
+                                                                errorMsg = "Incorrect PIN"
+                                                            }
                                                             enteredPin = ""
                                                         }
                                                     }

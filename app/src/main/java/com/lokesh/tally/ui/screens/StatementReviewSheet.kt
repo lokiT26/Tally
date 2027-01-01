@@ -23,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +50,9 @@ import com.lokesh.tally.util.SavedStatementDraftSummary
 import com.lokesh.tally.util.StatementDuplicateStatus
 import com.lokesh.tally.util.StatementImportEngine
 import com.lokesh.tally.util.StatementRowSplit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -173,6 +177,8 @@ fun StatementReviewSheet(
     hasSessionChanges: Boolean = false,
     createdAccountIdsInSession: Set<Long> = emptySet(),
     onMarkSessionEdited: () -> Unit = {},
+    onUpdateRow: (Int, (PreparedStatementRow) -> PreparedStatementRow) -> Unit = { _, _ -> },
+    onSetRowsSelected: (Set<Int>, Boolean) -> Unit = { _, _ -> },
     onChangeScope: (overrideAccountId: Long?, fromEpochDay: Long?, toEpochDay: Long?) -> Unit,
     onCreateAccount: (statement: ParsedPdfStatement, customName: String, openingOrLimitMinor: Long) -> Unit,
     onCreateInlineAccount: (name: String, kind: String, last4Digits: String, openingOrLimitMinor: Long, onCreated: (Long, String) -> Unit) -> Unit = { _, _, _, _, _ -> },
@@ -198,11 +204,11 @@ fun StatementReviewSheet(
     val timelinesById = remember(timelines) { timelines.associateBy { it.id } }
     val rawExistingEntries = remember(existingEntries) { existingEntries.map { it.entry } }
 
-    var rows by remember(prepared) { mutableStateOf(prepared.rows) }
-    var expandedRowIndex by remember(prepared) { mutableStateOf<Int?>(null) }
+    val rows = prepared.rows
+    var expandedRowIndex by remember(prepared.statement, activeDraftId) { mutableStateOf<Int?>(null) }
     // Always default to "New" tab even when newCount == 0 so user sees the clean "already in Tally" state first.
-    var activeFilter by remember(prepared) { mutableStateOf(StmtFilterTab.NEW) }
-    var hasUnsavedEdits by remember(prepared) { mutableStateOf(false) }
+    var activeFilter by remember(prepared.statement, activeDraftId) { mutableStateOf(StmtFilterTab.NEW) }
+    var hasUnsavedEdits by remember(hasSessionChanges) { mutableStateOf(hasSessionChanges) }
     var showUnsavedExitDialog by remember { mutableStateOf(false) }
     var draftLimitList by remember { mutableStateOf<List<SavedStatementDraftSummary>?>(null) }
     var closeAfterDraftSave by remember { mutableStateOf(false) }
@@ -224,9 +230,19 @@ fun StatementReviewSheet(
     val selectedAcc = selectedAccId?.let { accountsById[it] }
     val isSelectedAccNewInSession = selectedAccId != null && selectedAccId in createdAccountIdsInSession
 
-    val liveBalanceCheck = remember(stmt, selectedAcc, rows, rawExistingEntries) {
-        if (selectedAcc != null) {
-            StatementImportEngine.computeBalanceCheck(stmt, selectedAcc, rows, rawExistingEntries)
+    val balanceAffectingKey = remember(rows) {
+        rows.map { r ->
+            listOf(r.rowIndex, r.selected, r.detectedType, r.accountId, r.targetAccountId, r.rawRow.amountMinor)
+        }
+    }
+    val liveBalanceCheck by produceState(
+        initialValue = prepared.balanceCheck,
+        stmt, selectedAcc, balanceAffectingKey, rawExistingEntries,
+    ) {
+        value = if (selectedAcc != null) {
+            withContext(Dispatchers.Default) {
+                StatementImportEngine.computeBalanceCheck(stmt, selectedAcc, rows, rawExistingEntries)
+            }
         } else null
     }
 
@@ -261,9 +277,14 @@ fun StatementReviewSheet(
     val newRowsCount = remember(rows) { rows.count { it.duplicateStatus == StatementDuplicateStatus.NONE } }
     val dupRowsCount = remember(rows) { rows.count { it.duplicateStatus != StatementDuplicateStatus.NONE } }
     val selectedRows = remember(rows) { rows.filter { it.selected } }
-    val selectedAccountDeltas = remember(selectedAccId, selectedRows, accountsById) {
-        if (selectedAccId != null && selectedRows.isNotEmpty()) {
-            StatementImportEngine.computeSelectedAccountDeltas(selectedAccId, selectedRows, accountsById)
+    val selectedAccountDeltas by produceState(
+        initialValue = emptyMap<Long, Long>(),
+        selectedAccId, balanceAffectingKey, accountsById,
+    ) {
+        value = if (selectedAccId != null && selectedRows.isNotEmpty()) {
+            withContext(Dispatchers.Default) {
+                StatementImportEngine.computeSelectedAccountDeltas(selectedAccId, selectedRows, accountsById)
+            }
         } else emptyMap()
     }
     val incompleteCount = remember(selectedRows, selectedAccId, peopleById, spec) {
@@ -290,7 +311,7 @@ fun StatementReviewSheet(
     }
 
     fun updateRow(rowIdx: Int, transform: (PreparedStatementRow) -> PreparedStatementRow) {
-        rows = rows.map { if (it.rowIndex == rowIdx) transform(it) else it }
+        onUpdateRow(rowIdx, transform)
         hasUnsavedEdits = true
         onMarkSessionEdited()
     }
@@ -693,9 +714,7 @@ fun StatementReviewSheet(
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable {
                                         val visIds = visibleRows.map { it.rowIndex }.toSet()
-                                        rows = rows.map { r ->
-                                            if (r.rowIndex in visIds) r.copy(selected = !allVisibleSelected) else r
-                                        }
+                                        onSetRowsSelected(visIds, !allVisibleSelected)
                                         hasUnsavedEdits = true
                                     }
                                     .padding(horizontal = 6.dp, vertical = 4.dp),
@@ -842,29 +861,36 @@ fun StatementReviewSheet(
             title = { Text("Choose ${if (isCardStmt) "Credit Card" else "Bank Account"}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    eligibleAccounts.forEach { acc ->
-                        val active = acc.id == selectedAccId
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (active) t.accentSoft else t.cardAlt)
-                                .clickable {
-                                    showAccountPicker = false
-                                    onChangeScope(acc.id, prepared.fromEpochDay, prepared.toEpochDay)
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(eligibleAccounts, key = { it.id }, contentType = { "account" }) { acc ->
+                            val active = acc.id == selectedAccId
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (active) t.accentSoft else t.cardAlt)
+                                    .clickable {
+                                        showAccountPicker = false
+                                        onChangeScope(acc.id, prepared.fromEpochDay, prepared.toEpochDay)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(acc.emoji, fontSize = 18.sp)
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(acc.name, style = MaterialTheme.typography.titleSmall, color = t.text)
+                                    if (acc.last4Digits.isNotBlank()) {
+                                        Text("••${acc.last4Digits}", style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+                                    }
                                 }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(acc.emoji, fontSize = 18.sp)
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(acc.name, style = MaterialTheme.typography.titleSmall, color = t.text)
-                                if (acc.last4Digits.isNotBlank()) {
-                                    Text("••${acc.last4Digits}", style = MaterialTheme.typography.bodySmall, color = t.textMuted)
-                                }
+                                if (active) Icon(Icons.Rounded.CheckCircle, null, tint = t.accentStrong, modifier = Modifier.size(18.dp))
                             }
-                            if (active) Icon(Icons.Rounded.CheckCircle, null, tint = t.accentStrong, modifier = Modifier.size(18.dp))
                         }
                     }
                     HorizontalDivider(color = t.divider)
@@ -1381,6 +1407,20 @@ private fun StatementRowCard(
     val iouError = validateStatementRowIouError(row, peopleById, spec)
     val isIncomplete = row.selected && (!isStatementRowReadyToConfirm(row, statementAccountId) || iouError != null)
 
+    var titleDraft by remember(row.rowIndex) { mutableStateOf(row.suggestedTitle) }
+    var titleFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(row.suggestedTitle, titleFocused) {
+        if (!titleFocused && titleDraft != row.suggestedTitle) {
+            titleDraft = row.suggestedTitle
+        }
+    }
+    LaunchedEffect(titleDraft, titleFocused) {
+        if (titleFocused && titleDraft != row.suggestedTitle) {
+            delay(250L)
+            onUpdateRow(row.copy(suggestedTitle = titleDraft))
+        }
+    }
+
     val typeColor = when {
         row.detectedType == EntryType.INCOME && !isIncomeRefund -> Palette.income
         row.detectedType == EntryType.INCOME && isIncomeRefund -> Palette.income
@@ -1468,7 +1508,7 @@ private fun StatementRowCard(
             Spacer(Modifier.width(4.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    row.suggestedTitle.ifBlank { "Transaction" },
+                    titleDraft.ifBlank { "Transaction" },
                     style = MaterialTheme.typography.titleSmall,
                     color = if (row.selected) t.text else t.textMuted,
                     maxLines = 1,
@@ -1531,11 +1571,25 @@ private fun StatementRowCard(
                 HorizontalDivider(color = t.divider)
 
                 OutlinedTextField(
-                    value = row.suggestedTitle,
-                    onValueChange = { onUpdateRow(row.copy(suggestedTitle = it)) },
+                    value = titleDraft,
+                    onValueChange = { titleDraft = it },
                     label = { Text("Title") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = {
+                        if (titleDraft != row.suggestedTitle) {
+                            onUpdateRow(row.copy(suggestedTitle = titleDraft))
+                        }
+                    }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { fs ->
+                            val lost = titleFocused && !fs.isFocused
+                            titleFocused = fs.isFocused
+                            if (lost && titleDraft != row.suggestedTitle) {
+                                onUpdateRow(row.copy(suggestedTitle = titleDraft))
+                            }
+                        },
                 )
 
                 // Unified 4 Main Types matching QuickLogSheet & SmsReviewSheet
@@ -1875,8 +1929,15 @@ private fun StatementRowCard(
                         if (row.splits.isNotEmpty()) {
                             row.splits.forEach { sp ->
                                 val person = peopleById[sp.personId] ?: return@forEach
-                                var amtText by remember(row.rowIndex, sp.personId, sp.amountMinor) {
+                                var amtText by remember(row.rowIndex, sp.personId) {
                                     mutableStateOf(MoneyFormat.formatPlainInput(sp.amountMinor, spec))
+                                }
+                                var splitFocused by remember(row.rowIndex, sp.personId) { mutableStateOf(false) }
+                                LaunchedEffect(sp.amountMinor, splitFocused) {
+                                    if (!splitFocused) {
+                                        val formatted = MoneyFormat.formatPlainInput(sp.amountMinor, spec)
+                                        if (amtText != formatted) amtText = formatted
+                                    }
                                 }
                                 Row(
                                     Modifier.fillMaxWidth(),
@@ -1887,8 +1948,9 @@ private fun StatementRowCard(
                                     OutlinedTextField(
                                         value = amtText,
                                         onValueChange = { raw ->
-                                            amtText = raw.filter { ch -> ch.isDigit() || ch == '.' }
-                                            val parsed = MoneyFormat.parseInputToMinor(amtText, spec)
+                                            val cleaned = raw.filter { ch -> ch.isDigit() || ch == '.' }
+                                            amtText = cleaned
+                                            val parsed = MoneyFormat.parseInputToMinor(cleaned, spec)
                                             if (parsed != null && parsed > 0L) {
                                                 onUpdateRow(
                                                     row.copy(
@@ -1902,7 +1964,9 @@ private fun StatementRowCard(
                                         singleLine = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         label = { Text(spec.symbol.trim()) },
-                                        modifier = Modifier.width(120.dp),
+                                        modifier = Modifier
+                                            .width(120.dp)
+                                            .onFocusChanged { fs -> splitFocused = fs.isFocused },
                                     )
                                 }
                             }

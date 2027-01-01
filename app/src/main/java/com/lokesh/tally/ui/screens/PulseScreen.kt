@@ -61,6 +61,7 @@ fun PulseScreen(
     investments: List<Investment>,
     people: List<Person>,
     timelines: List<TimelineEvent> = emptyList(),
+    knownPeopleLower: Set<String> = emptySet(),
     activeTimelineSummary: TimelineSummary? = null,
     pendingSmsCount: Int,
     onOpenSmsReview: () -> Unit,
@@ -96,9 +97,6 @@ fun PulseScreen(
     val investmentsById = remember(investments) { investments.associateBy { it.id } }
     val peopleById = remember(people) { people.associateBy { it.id } }
     val timelinesById = remember(timelines) { timelines.associateBy { it.id } }
-    val knownPeopleLower = remember(entries, people) {
-        TitleTagParser.collectKnownPeopleLower(entries, people)
-    }
 
     val today = Dates.todayEpochDay()
 
@@ -152,7 +150,7 @@ fun PulseScreen(
         contentPadding = tallyMainTabPadding()
     ) {
         // Header (Top utility row: Date + Action Icons; Full-width greeting line below so words never wrap 1-per-line!)
-        item(key = "header") {
+        item(key = "header", contentType = "header") {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     Dates.todayHeader(),
@@ -183,7 +181,7 @@ fun PulseScreen(
 
         // Sample Mode Banner
         if (hasSampleData) {
-            item(key = "sample_banner") {
+            item(key = "sample_banner", contentType = "sample_banner") {
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -211,7 +209,7 @@ fun PulseScreen(
 
         // Silent Opt-In SMS Review Queue Banner
         if (pendingSmsCount > 0) {
-            item(key = "sms_review_banner") {
+            item(key = "sms_review_banner", contentType = "sms_review_banner") {
                 val bannerTint = t.accentStrong
                 Row(
                     Modifier
@@ -270,7 +268,7 @@ fun PulseScreen(
 
         // Slim Active-Trip Strip (vanishes completely when ended!)
         if (activeTimelineSummary != null) {
-            item(key = "active_trip_strip") {
+            item(key = "active_trip_strip", contentType = "trip") {
                 val trip = activeTimelineSummary.timeline
                 val tripTint = Palette.vivid.getOrElse(trip.colorIndex) { t.accentStrong }
                 Row(
@@ -329,7 +327,7 @@ fun PulseScreen(
         }
 
         // Monthly Spend Card (Clean, Private Spending Pulse + Optional Horizontal Budget Bar)
-        item(key = "hero_card") {
+        item(key = "hero_card", contentType = "hero") {
             PulseHeroCard(
                 metrics = metrics,
                 settings = settings,
@@ -340,7 +338,7 @@ fun PulseScreen(
 
         // Filter Chips (Hidden when empty; progressive chips appear only when relevant data exists)
         if (entries.isNotEmpty() || filterIndex != 0) {
-            item(key = "filter_chips") {
+            item(key = "filter_chips", contentType = "filters") {
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -364,7 +362,7 @@ fun PulseScreen(
         if (metrics.upcomingItems.isNotEmpty() && (filterIndex == 0 || filterIndex == 3)) {
             val allUpcoming = metrics.upcomingItems
             val visibleUpcoming = if (showAllUpcoming) allUpcoming else allUpcoming.take(1)
-            item(key = "upcoming_header") {
+            item(key = "upcoming_header", contentType = "section_header") {
                 SectionHeader(
                     title = "Upcoming",
                     count = allUpcoming.size,
@@ -380,7 +378,7 @@ fun PulseScreen(
                     } else null
                 )
             }
-            items(visibleUpcoming, key = { it.key }) { up ->
+            items(visibleUpcoming, key = { it.key }, contentType = { "upcoming" }) { up ->
                 val daysLeft = Dates.daysUntil(up.dueEpochDay, today)
                 val dueBadgeText = when {
                     daysLeft < 0L -> "Overdue"
@@ -462,13 +460,13 @@ fun PulseScreen(
 
         // Today's Entries
         if (todayEntries.isNotEmpty()) {
-            item(key = "today_header") {
+            item(key = "today_header", contentType = "section_header") {
                 SectionHeader(
                     title = "Today",
                     count = todayEntries.size
                 )
             }
-            items(todayEntries, key = { "td_${it.entry.id}" }) { item ->
+            items(todayEntries, key = { "td_${it.entry.id}" }, contentType = { "entry" }) { item ->
                 SwipeableEntryCard(
                     item = item,
                     accountsById = accountsById,
@@ -490,10 +488,10 @@ fun PulseScreen(
 
         // Recent Entries
         if (recentOlderEntries.isNotEmpty()) {
-            item(key = "recent_header") {
+            item(key = "recent_header", contentType = "section_header") {
                 SectionHeader("Recent", count = recentOlderEntries.size)
             }
-            items(recentOlderEntries, key = { "rc_${it.entry.id}" }) { item ->
+            items(recentOlderEntries, key = { "rc_${it.entry.id}" }, contentType = { "entry" }) { item ->
                 SwipeableEntryCard(
                     item = item,
                     accountsById = accountsById,
@@ -514,7 +512,7 @@ fun PulseScreen(
         }
 
         if (todayEntries.isEmpty() && recentOlderEntries.isEmpty()) {
-            item(key = "empty") {
+            item(key = "empty", contentType = "empty") {
                 EmptyState(
                     emoji = "🌿",
                     title = "Calm & Clear",

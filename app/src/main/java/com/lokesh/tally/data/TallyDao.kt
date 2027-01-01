@@ -172,6 +172,15 @@ interface TallyDao {
     @Query("SELECT * FROM ledger_entries ORDER BY epochDay DESC, COALESCE(timeMinutes, 1440) DESC, createdAt DESC, id DESC")
     fun observeAllEntriesWithItems(): Flow<List<EntryWithItems>>
 
+    @Query("SELECT * FROM ledger_entries ORDER BY epochDay DESC, COALESCE(timeMinutes, 1440) DESC, createdAt DESC, id DESC")
+    fun observeAllEntriesOrdered(): Flow<List<LedgerEntry>>
+
+    @Query("SELECT * FROM entry_line_items ORDER BY entryId ASC, sortOrder ASC")
+    fun observeAllLineItems(): Flow<List<EntryLineItem>>
+
+    @Query("SELECT * FROM entry_splits ORDER BY entryId ASC, id ASC")
+    fun observeAllEntrySplits(): Flow<List<EntrySplit>>
+
     @Transaction
     @Query("SELECT * FROM ledger_entries WHERE id = :id")
     suspend fun getEntryWithItems(id: Long): EntryWithItems?

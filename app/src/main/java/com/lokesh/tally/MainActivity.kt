@@ -74,8 +74,10 @@ import com.lokesh.tally.ui.theme.TallyTheme
 import com.lokesh.tally.ui.theme.tally
 import com.lokesh.tally.util.Dates
 import com.lokesh.tally.util.MoneyFormat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -92,6 +94,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by vm.settings.collectAsStateWithLifecycle()
             val s = settings ?: return@setContent
+            val shouldSecure = s.appLockMode != AppLockMode.NONE || s.privacyBlur
+            LaunchedEffect(shouldSecure) {
+                if (shouldSecure) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
             TallyTheme(s) {
                 val t = tally
                 LaunchedEffect(t.dark) {
@@ -182,6 +189,8 @@ private fun TallyRootApp(
         AppLockScreen(
             mode = s.appLockMode,
             expectedPinHash = s.pinHash,
+            pinSalt = s.pinSalt,
+            onMigrateLegacyPin = { vm.migrateLegacyPin(it) },
             onUnlocked = {
                 backgroundedAtMillis = 0L
                 unlockedThisSession = true
@@ -192,63 +201,28 @@ private fun TallyRootApp(
 
     // 2. First-Launch Onboarding Gate
     if (!s.onboardingCompleted) {
+        val isOnboardingSubmitting by vm.isOnboardingSubmitting.collectAsStateWithLifecycle()
         OnboardingScreen(
             initialUserName = s.userName,
+            isSubmitting = isOnboardingSubmitting,
             onExploreSample = { name, enableSms ->
-                scope.launch {
-                    vm.repo.seedRealisticSampleData(name)
-                    if (enableSms) {
-                        vm.repo.settings.enableSmsTrackingFromNow(System.currentTimeMillis())
-                    }
-                }
+                vm.completeOnboardingExploreSample(name, enableSms)
             },
             onSkipForNow = { name, spec, enableSms ->
-                scope.launch {
-                    vm.repo.completeQuickSetup(
-                        userName = name,
-                        currencySpec = spec,
-                        primaryBankName = "Primary Bank",
-                        primaryBankBalanceMinor = 0L,
-                        primaryBankLast4 = "",
-                        createPrimaryBank = !enableSms,
-                        addCreditCard = false,
-                        cardName = "",
-                        cardLimitMinor = 0L,
-                        cardBillingDay = 18,
-                        cardDueDay = 7,
-                        cardLast4 = "",
-                        emergencyInitialMinor = 0L,
-                        monthlySpendCapMinor = 30_000_00L,
-                        useMonthlyCap = false,
-                    )
-                    if (enableSms) {
-                        vm.repo.settings.enableSmsTrackingFromNow(System.currentTimeMillis())
-                    }
-                }
+                vm.completeOnboardingSkip(name, spec, enableSms)
             },
             onCompleteSetup = { name, spec, bankName, bankBal, bankLast4, hasManualBank, cap, useCap, enableSms ->
-                scope.launch {
-                    vm.repo.completeQuickSetup(
-                        userName = name,
-                        currencySpec = spec,
-                        primaryBankName = bankName,
-                        primaryBankBalanceMinor = bankBal,
-                        primaryBankLast4 = bankLast4,
-                        createPrimaryBank = hasManualBank || !enableSms,
-                        addCreditCard = false,
-                        cardName = "",
-                        cardLimitMinor = 0L,
-                        cardBillingDay = 18,
-                        cardDueDay = 7,
-                        cardLast4 = "",
-                        emergencyInitialMinor = 0L,
-                        monthlySpendCapMinor = cap,
-                        useMonthlyCap = useCap,
-                    )
-                    if (enableSms) {
-                        vm.repo.settings.enableSmsTrackingFromNow(System.currentTimeMillis())
-                    }
-                }
+                vm.completeOnboardingQuickSetup(
+                    userName = name,
+                    spec = spec,
+                    bankName = bankName,
+                    bankBalMinor = bankBal,
+                    bankLast4 = bankLast4,
+                    hasManualBank = hasManualBank,
+                    monthlyCapMinor = cap,
+                    useCap = useCap,
+                    enableSms = enableSms,
+                )
             }
         )
         return
@@ -271,14 +245,15 @@ private fun TallyRootApp(
     val timelines by vm.timelines.collectAsStateWithLifecycle()
     val timelineSummaries by vm.timelineSummaries.collectAsStateWithLifecycle()
     val activeTimelineSummary by vm.activeTimelineSummary.collectAsStateWithLifecycle()
+    val knownPeopleLower by vm.knownPeopleLower.collectAsStateWithLifecycle()
 
     var tab by rememberSaveable { mutableIntStateOf(0) } // 0=Pulse, 1=Ledger, 2=Vaults, 3=Insights
     var overlay by remember { mutableStateOf(TallyOverlay.None) }
 
-    var showQuickLog by remember { mutableStateOf(false) }
-    var editingEntry by remember { mutableStateOf<EntryWithItems?>(null) }
-    var pendingSmsBeingEdited by remember { mutableStateOf<PendingSmsItem?>(null) }
-    var prefillType by remember { mutableStateOf<String?>(null) }
+    val showQuickLog by vm.quickLogOpen.collectAsStateWithLifecycle()
+    val editingEntry by vm.quickLogEditingEntry.collectAsStateWithLifecycle()
+    val pendingSmsBeingEdited by vm.quickLogPendingSms.collectAsStateWithLifecycle()
+    val prefillType by vm.quickLogPrefillType.collectAsStateWithLifecycle()
 
     var showSmsReviewSheet by remember { mutableStateOf(false) }
     var showTripsManager by remember { mutableStateOf(false) }
@@ -320,14 +295,18 @@ private fun TallyRootApp(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            val resolvedName = runCatching {
-                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+            scope.launch {
+                val resolvedName = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+                        }
+                    }.getOrNull().orEmpty().ifBlank { "Statement.pdf" }
                 }
-            }.getOrNull().orEmpty().ifBlank { "Statement.pdf" }
-            vm.startPdfStatementImport(uri, resolvedName) { err ->
-                showUndoSnackbar(err)
+                vm.startPdfStatementImport(uri, resolvedName) { err ->
+                    showUndoSnackbar(err)
+                }
             }
         }
     }
@@ -347,9 +326,18 @@ private fun TallyRootApp(
         if (hasActiveReminders) ensureNotificationPermission()
     }
 
+    var lastAutoSmsSyncMillis by remember { mutableLongStateOf(0L) }
+    fun triggerAutoSmsSyncIfNeeded() {
+        val now = System.currentTimeMillis()
+        if (now - lastAutoSmsSyncMillis >= 1_500L) {
+            lastAutoSmsSyncMillis = now
+            vm.syncFutureSmsFromSystemInbox()
+        }
+    }
+
     LaunchedEffect(s.smsTrackingEnabled, s.smsEnabledAnchorMillis) {
         if (s.smsTrackingEnabled && s.smsEnabledAnchorMillis > 0L) {
-            vm.syncFutureSmsFromSystemInbox()
+            triggerAutoSmsSyncIfNeeded()
         }
     }
 
@@ -357,8 +345,8 @@ private fun TallyRootApp(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 vm.refreshAutoEndedTimelines()
-                if (s.smsTrackingEnabled) {
-                    vm.syncFutureSmsFromSystemInbox()
+                if (s.smsTrackingEnabled && s.smsEnabledAnchorMillis > 0L) {
+                    triggerAutoSmsSyncIfNeeded()
                 }
             }
         }
@@ -372,12 +360,10 @@ private fun TallyRootApp(
         val i = curIntent ?: return@LaunchedEffect
         when (i.getStringExtra(MainActivity.EXTRA_ACTION)) {
             MainActivity.ACTION_NEW_EXPENSE -> {
-                prefillType = EntryType.EXPENSE
-                showQuickLog = true
+                vm.openQuickLog(prefill = EntryType.EXPENSE)
             }
             MainActivity.ACTION_NEW_INCOME -> {
-                prefillType = EntryType.INCOME
-                showQuickLog = true
+                vm.openQuickLog(prefill = EntryType.INCOME)
             }
             MainActivity.ACTION_VAULTS -> {
                 tab = 2
@@ -420,6 +406,7 @@ private fun TallyRootApp(
                     investments = investments,
                     people = people,
                     timelines = timelines,
+                    knownPeopleLower = knownPeopleLower,
                     activeTimelineSummary = activeTimelineSummary,
                     pendingSmsCount = pendingSmsItems.size,
                     onOpenSmsReview = { showSmsReviewSheet = true },
@@ -444,7 +431,7 @@ private fun TallyRootApp(
                         vm.sessionUi.vaultsScrollTopTrigger++
                         tab = 2
                     },
-                    onOpenEntry = { editingEntry = it },
+                    onOpenEntry = { vm.openQuickLog(editing = it) },
                     onDeleteEntry = ::deleteEntryWithUndo,
                     onPreviewReceipt = { previewReceiptPath = it },
                 )
@@ -459,9 +446,10 @@ private fun TallyRootApp(
                     investments = investments,
                     people = people,
                     timelines = timelines,
+                    knownPeopleLower = knownPeopleLower,
                     onOpenTimelineDetail = { activeTripDetailId = it },
                     onOpenTimelinesManager = { showTripsManager = true },
-                    onOpenEntry = { editingEntry = it },
+                    onOpenEntry = { vm.openQuickLog(editing = it) },
                     onDeleteEntry = ::deleteEntryWithUndo,
                     onPreviewReceipt = { previewReceiptPath = it },
                 )
@@ -613,9 +601,7 @@ private fun TallyRootApp(
                     .background(Brush.linearGradient(listOf(t.accentStrong, t.accent.partner)))
                     .clickable {
                         if (s.haptics) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        prefillType = null
-                        editingEntry = null
-                        showQuickLog = true
+                        vm.openQuickLog()
                     },
                 contentAlignment = Alignment.Center
             ) {
@@ -644,11 +630,12 @@ private fun TallyRootApp(
                         investments = investments,
                         people = people,
                         timelines = timelines,
+                        knownPeopleLower = knownPeopleLower,
                         autoFocusSearch = true,
                         onCloseOverlayIfSearch = { overlay = TallyOverlay.None },
                         onOpenTimelineDetail = { activeTripDetailId = it },
                         onOpenTimelinesManager = { showTripsManager = true },
-                        onOpenEntry = { editingEntry = it },
+                        onOpenEntry = { vm.openQuickLog(editing = it) },
                         onDeleteEntry = ::deleteEntryWithUndo,
                         onPreviewReceipt = { previewReceiptPath = it },
                     )
@@ -774,33 +761,35 @@ private fun TallyRootApp(
                 },
                 onEditInQuickLog = { item ->
                     showSmsReviewSheet = false
-                    pendingSmsBeingEdited = item
                     val needsFx = item.requiresManualCurrencyConversion(s.currencyCode)
                     val prefillAmount = if (needsFx) 0L else item.amountMinor
                     val isIncomeRefund = item.detectedType == EntryType.INCOME &&
                         (item.isCreditCardHint || item.suggestedStreamId == null)
-                    editingEntry = EntryWithItems(
-                        entry = LedgerEntry(
-                            id = 0L,
-                            type = item.detectedType,
-                            amountMinor = prefillAmount,
-                            currencyCode = s.currencyCode,
-                            baseAmountMinor = prefillAmount,
-                            title = item.suggestedTitle,
-                            merchantOrPerson = if (item.detectedType == EntryType.EXPENSE) {
-                                com.lokesh.tally.util.TitleTagParser.extract(item.suggestedTitle).place
-                            } else "",
-                            referenceId = item.referenceId,
-                            rawSms = com.lokesh.tally.util.IndianSmsEngine.formatStoredRawSms(item.sender, item.rawBody),
-                            epochDay = item.epochDay,
-                            accountId = item.matchedAccountId,
-                            targetAccountId = item.matchedTargetAccountId,
-                            categoryId = if (item.detectedType == EntryType.EXPENSE || isIncomeRefund) item.suggestedCategoryId else null,
-                            incomeStreamId = if (item.detectedType == EntryType.INCOME && !isIncomeRefund) item.suggestedStreamId else null,
-                            investmentId = item.suggestedInvestmentId,
-                            personId = item.suggestedPersonId,
-                            emiLoanId = item.suggestedEmiLoanId,
-                            timelineId = item.suggestedTimelineId,
+                    vm.openQuickLog(
+                        pendingSms = item,
+                        editing = EntryWithItems(
+                            entry = LedgerEntry(
+                                id = 0L,
+                                type = item.detectedType,
+                                amountMinor = prefillAmount,
+                                currencyCode = s.currencyCode,
+                                baseAmountMinor = prefillAmount,
+                                title = item.suggestedTitle,
+                                merchantOrPerson = if (item.detectedType == EntryType.EXPENSE) {
+                                    com.lokesh.tally.util.TitleTagParser.extract(item.suggestedTitle).place
+                                } else "",
+                                referenceId = item.referenceId,
+                                rawSms = com.lokesh.tally.util.IndianSmsEngine.formatStoredRawSms(item.sender, item.rawBody),
+                                epochDay = item.epochDay,
+                                accountId = item.matchedAccountId,
+                                targetAccountId = item.matchedTargetAccountId,
+                                categoryId = if (item.detectedType == EntryType.EXPENSE || isIncomeRefund) item.suggestedCategoryId else null,
+                                incomeStreamId = if (item.detectedType == EntryType.INCOME && !isIncomeRefund) item.suggestedStreamId else null,
+                                investmentId = item.suggestedInvestmentId,
+                                personId = item.suggestedPersonId,
+                                emiLoanId = item.suggestedEmiLoanId,
+                                timelineId = item.suggestedTimelineId,
+                            )
                         )
                     )
                 },
@@ -823,18 +812,25 @@ private fun TallyRootApp(
         }
 
         // Full-Screen PDF Statement Review Overlay Page (highest priority overlay; snackbar Dialog floats above it)
-        val lastPreparedStmt = remember { mutableStateOf(statementImport.prepared) }.also {
-            if (statementImport.prepared != null) it.value = statementImport.prepared
-        }.value
+        var lastPreparedStmt by remember { mutableStateOf(statementImport.prepared) }
+        LaunchedEffect(statementImport.prepared) {
+            if (statementImport.prepared != null) {
+                lastPreparedStmt = statementImport.prepared
+            } else {
+                kotlinx.coroutines.delay(220L)
+                lastPreparedStmt = null
+            }
+        }
+        val renderedStmt = lastPreparedStmt
         AnimatedVisibility(
             visible = statementImport.prepared != null,
             enter = slideInVertically(spring(dampingRatio = 0.9f, stiffness = 500f)) { it / 6 } + fadeIn(),
             exit = slideOutVertically(tween(180)) { it / 6 } + fadeOut(tween(180)),
         ) {
-            if (lastPreparedStmt != null) {
+            if (renderedStmt != null) {
                 StatementReviewSheet(
                     fileName = statementImport.fileName,
-                    prepared = lastPreparedStmt,
+                    prepared = renderedStmt,
                     isLoading = statementImport.isLoading,
                     accounts = accounts,
                     categories = categories,
@@ -850,6 +846,8 @@ private fun TallyRootApp(
                     hasSessionChanges = statementImport.hasSessionChanges,
                     createdAccountIdsInSession = statementImport.createdAccountIdsInSession,
                     onMarkSessionEdited = { vm.markStatementSessionEdited() },
+                    onUpdateRow = { idx, transform -> vm.updateStatementRow(idx, transform) },
+                    onSetRowsSelected = { indices, selected -> vm.setStatementRowsSelected(indices, selected) },
                     onChangeScope = { overrideAccId, fromDay, toDay ->
                         vm.reprepareStatement(overrideAccId, fromDay, toDay)
                     },
@@ -928,25 +926,38 @@ private fun TallyRootApp(
                 val dialogWindow = (parentView as? DialogWindowProvider)?.window
                 val density = LocalDensity.current
                 val bottomOffsetPx = with(density) { (if (hasModalOrOverlay) 20.dp else 96.dp).roundToPx() }
+                var snackbarWindowConfigured by remember { mutableStateOf(false) }
                 SideEffect {
-                    (parentView as? View)?.elevation = 0f
+                    if (!snackbarWindowConfigured) {
+                        (parentView as? View)?.elevation = 0f
+                    }
                     dialogWindow?.let { w ->
-                        w.setDimAmount(0f)
-                        w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                        w.addFlags(
-                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                        )
-                        w.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
-                        w.setWindowAnimations(0)
+                        if (!snackbarWindowConfigured) {
+                            w.setDimAmount(0f)
+                            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                            w.addFlags(
+                                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                            )
+                            w.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+                            w.setWindowAnimations(0)
+                            snackbarWindowConfigured = true
+                        }
                         // Lift the Dialog window itself above the bottom navigation bar + "+" FAB so its hit-box
                         // NEVER intercepts taps on bottom navigation items while a snackbar is visible.
                         val lp = w.attributes
-                        lp.gravity = Gravity.BOTTOM
-                        lp.y = bottomOffsetPx
-                        lp.width = WindowManager.LayoutParams.MATCH_PARENT
-                        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
-                        w.attributes = lp
+                        if (
+                            lp.gravity != Gravity.BOTTOM ||
+                            lp.y != bottomOffsetPx ||
+                            lp.width != WindowManager.LayoutParams.MATCH_PARENT ||
+                            lp.height != WindowManager.LayoutParams.WRAP_CONTENT
+                        ) {
+                            lp.gravity = Gravity.BOTTOM
+                            lp.y = bottomOffsetPx
+                            lp.width = WindowManager.LayoutParams.MATCH_PARENT
+                            lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                            w.attributes = lp
+                        }
                     }
                 }
                 val offsetX = remember(activeSnackbarData) { Animatable(0f) }
@@ -987,14 +998,13 @@ private fun TallyRootApp(
     // Quick-Log / Edit Bottom Sheet
     if (showQuickLog || editingEntry != null) {
         fun clearSheet() {
-            showQuickLog = false
-            editingEntry = null
-            pendingSmsBeingEdited = null
-            prefillType = null
+            vm.closeQuickLog()
         }
         QuickLogSheet(
             initialEntry = editingEntry,
             prefillType = prefillType,
+            retainedState = vm.activeQuickLogState,
+            onRetainState = { vm.activeQuickLogState = it },
             metrics = metrics,
             accounts = accounts,
             categories = categories,
@@ -1033,7 +1043,7 @@ private fun TallyRootApp(
                                 savedEmiLoanId = entry.emiLoanId,
                                 savedStreamId = entry.incomeStreamId,
                             )
-                            pendingSmsBeingEdited = null
+                            vm.quickLogPendingSms.value = null
                         }
                         if (!keepOpen) clearSheet()
                         val undoSaved: () -> Unit = if (confirmedPendingId != null) {
@@ -1330,7 +1340,7 @@ private fun TallyRootApp(
             onUpdateEntries = { selectedIds ->
                 vm.updateTimelineEntries(selectedTripSummary.timeline.id, selectedIds)
             },
-            onOpenEntry = { editingEntry = it },
+            onOpenEntry = { vm.openQuickLog(editing = it) },
             onPreviewReceipt = { previewReceiptPath = it },
         )
     }

@@ -383,356 +383,370 @@ fun TripEditorDialog(
                 .clip(RoundedCornerShape(28.dp))
                 .background(t.bg)
                 .padding(20.dp)
-                .verticalScroll(rememberScrollState())
                 .animateContentSize()
         ) {
-            Text(
-                if (isEdit) "Edit Trip" else "New Trip",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-                color = t.text,
-            )
-            Spacer(Modifier.height(14.dp))
-
-            if (!isEdit) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(t.cardAlt)
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    ModeTabPill(
-                        label = "🟢 Live Trip",
-                        selected = isLiveMode,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            isLiveMode = true
-                            hasEndDate = false
-                            startEpochDay = today
-                        },
-                    )
-                    ModeTabPill(
-                        label = "🗓️ Past Dates",
-                        selected = !isLiveMode,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            isLiveMode = false
-                            hasEndDate = true
-                            if (endEpochDay > today) endEpochDay = today
-                            if (startEpochDay > endEpochDay) startEpochDay = (endEpochDay - 3L)
-                        },
-                    )
-                }
-                Spacer(Modifier.height(14.dp))
-            }
-
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text("Trip name") },
-                placeholder = { Text("e.g. Goa, Pune Work Visit") },
-                singleLine = true,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(12.dp))
-
-            // Emoji strip
-            Row(
-                Modifier
+            LazyColumn(
+                modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .weight(1f, fill = false),
             ) {
-                tripEmojis.forEach { em ->
-                    val sel = emoji == em
-                    Box(
-                        Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(if (sel) t.accentSoft else t.cardAlt)
-                            .then(if (sel) Modifier.border(1.5.dp, t.accentStrong, CircleShape) else Modifier)
-                            .clickable { emoji = em },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(em, fontSize = 18.sp)
-                    }
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-
-            // Color dots
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Palette.vivid.take(7).forEachIndexed { idx, col ->
-                    val sel = colorIndex == idx
-                    Box(
-                        Modifier
-                            .size(if (sel) 28.dp else 24.dp)
-                            .clip(CircleShape)
-                            .background(col)
-                            .then(if (sel) Modifier.border(2.dp, t.text, CircleShape) else Modifier)
-                            .clickable { colorIndex = idx }
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            // Start date row
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(t.card)
-                    .clickable { pickDateFor = "START" }
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Start date", style = MaterialTheme.typography.bodyMedium, color = t.textMuted)
-                Text(
-                    Dates.formatFullDate(startEpochDay),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = t.text,
-                )
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            // End date row (optional for Live Trip, required for Past Dates)
-            if (isLiveMode) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(t.card)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
+                item(key = "trip_form_header", contentType = "form") {
+                    Column {
                         Text(
-                            if (hasEndDate) "Auto-end date" else "End date",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = t.textMuted,
+                            if (isEdit) "Edit Trip" else "New Trip",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = t.text,
                         )
-                        Text(
-                            if (hasEndDate) Dates.formatFullDate(endEpochDay) else "Until I end it",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (hasEndDate) t.text else t.accentStrong,
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (hasEndDate) {
-                            TextButton(
-                                onClick = { pickDateFor = "END" },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            ) {
-                                Text("Change")
-                            }
-                            TextButton(
-                                onClick = { hasEndDate = false },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            ) {
-                                Text("Clear", color = t.textMuted)
-                            }
-                        } else {
-                            TextButton(
-                                onClick = {
-                                    hasEndDate = true
-                                    endEpochDay = maxOf(startEpochDay, endEpochDay)
-                                    pickDateFor = "END"
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            ) {
-                                Text("Set optional")
-                            }
-                        }
-                    }
-                }
-            } else {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(t.card)
-                        .clickable { pickDateFor = "END" }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("End date", style = MaterialTheme.typography.bodyMedium, color = t.textMuted)
-                    Text(
-                        Dates.formatFullDate(endEpochDay),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = t.text,
-                    )
-                }
-            }
+                        Spacer(Modifier.height(14.dp))
 
-            if (isEdit) {
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(t.card)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Active live trip", style = MaterialTheme.typography.bodyMedium, color = t.text)
-                        Text(
-                            "Auto-suggests new expenses & matching refunds",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = t.textMuted,
-                        )
-                    }
-                    Switch(
-                        checked = isLiveMode,
-                        onCheckedChange = { checked ->
-                            isLiveMode = checked
-                            if (checked && hasEndDate && endEpochDay < today) {
-                                hasEndDate = false
-                            }
-                        },
-                    )
-                }
-            }
-
-            // Live mode backfill checkbox
-            if (!isEdit && isLiveMode && liveEligibleSinceStart.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(t.card)
-                        .clickable { includeLoggedSinceStart = !includeLoggedSinceStart }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Checkbox(
-                        checked = includeLoggedSinceStart,
-                        onCheckedChange = { includeLoggedSinceStart = it },
-                    )
-                    Text(
-                        "Include ${liveEligibleSinceStart.size} expense${if (liveEligibleSinceStart.size == 1) "" else "s"} already logged since ${Dates.formatDayLabel(startEpochDay)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = t.text,
-                    )
-                }
-            }
-
-            // Past dates smart checklist
-            if (!isEdit && !isLiveMode) {
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        "Matching entries",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = t.text,
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (includeBuffer14d) t.accentSoft else t.cardAlt)
-                            .clickable { includeBuffer14d = !includeBuffer14d }
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text(
-                            "±14d tickets & refunds",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (includeBuffer14d) t.accentStrong else t.textMuted,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                if (pastCandidateWindow.isEmpty()) {
-                    Text(
-                        "No eligible expenses or refunds found in this date range.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = t.textMuted,
-                        modifier = Modifier.padding(vertical = 8.dp),
-                    )
-                } else {
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 200.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(t.card)
-                            .verticalScroll(rememberScrollState())
-                            .padding(vertical = 4.dp)
-                    ) {
-                        pastCandidateWindow.forEach { ew ->
-                            val e = ew.entry
-                            val isRef = e.type == EntryType.INCOME &&
-                                IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById)
-                            val checked = selectedPastIds[e.id] == true
-                            val cat = e.categoryId?.let { categoriesById[it] }
+                        if (!isEdit) {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clickable { selectedPastIds[e.id] = !checked }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(t.cardAlt)
+                                    .padding(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                ModeTabPill(
+                                    label = "🟢 Live Trip",
+                                    selected = isLiveMode,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        isLiveMode = true
+                                        hasEndDate = false
+                                        startEpochDay = today
+                                    },
+                                )
+                                ModeTabPill(
+                                    label = "🗓️ Past Dates",
+                                    selected = !isLiveMode,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        isLiveMode = false
+                                        hasEndDate = true
+                                        if (endEpochDay > today) endEpochDay = today
+                                        if (startEpochDay > endEpochDay) startEpochDay = (endEpochDay - 3L)
+                                    },
+                                )
+                            }
+                            Spacer(Modifier.height(14.dp))
+                        }
+
+                        OutlinedTextField(
+                            value = name,
+                            onValueChange = { name = it },
+                            label = { Text("Trip name") },
+                            placeholder = { Text("e.g. Goa, Pune Work Visit") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(12.dp))
+
+                        // Emoji strip
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            tripEmojis.forEach { em ->
+                                val sel = emoji == em
+                                Box(
+                                    Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(if (sel) t.accentSoft else t.cardAlt)
+                                        .then(if (sel) Modifier.border(1.5.dp, t.accentStrong, CircleShape) else Modifier)
+                                        .clickable { emoji = em },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(em, fontSize = 18.sp)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+
+                        // Color dots
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Palette.vivid.take(7).forEachIndexed { idx, col ->
+                                val sel = colorIndex == idx
+                                Box(
+                                    Modifier
+                                        .size(if (sel) 28.dp else 24.dp)
+                                        .clip(CircleShape)
+                                        .background(col)
+                                        .then(if (sel) Modifier.border(2.dp, t.text, CircleShape) else Modifier)
+                                        .clickable { colorIndex = idx }
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+
+                        // Start date row
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(t.card)
+                                .clickable { pickDateFor = "START" }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Start date", style = MaterialTheme.typography.bodyMedium, color = t.textMuted)
+                            Text(
+                                Dates.formatFullDate(startEpochDay),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = t.text,
+                            )
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+
+                        // End date row (optional for Live Trip, required for Past Dates)
+                        if (isLiveMode) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(t.card)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        if (hasEndDate) "Auto-end date" else "End date",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = t.textMuted,
+                                    )
+                                    Text(
+                                        if (hasEndDate) Dates.formatFullDate(endEpochDay) else "Until I end it",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (hasEndDate) t.text else t.accentStrong,
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (hasEndDate) {
+                                        TextButton(
+                                            onClick = { pickDateFor = "END" },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        ) {
+                                            Text("Change")
+                                        }
+                                        TextButton(
+                                            onClick = { hasEndDate = false },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        ) {
+                                            Text("Clear", color = t.textMuted)
+                                        }
+                                    } else {
+                                        TextButton(
+                                            onClick = {
+                                                hasEndDate = true
+                                                endEpochDay = maxOf(startEpochDay, endEpochDay)
+                                                pickDateFor = "END"
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        ) {
+                                            Text("Set optional")
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(t.card)
+                                    .clickable { pickDateFor = "END" }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("End date", style = MaterialTheme.typography.bodyMedium, color = t.textMuted)
+                                Text(
+                                    Dates.formatFullDate(endEpochDay),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = t.text,
+                                )
+                            }
+                        }
+
+                        if (isEdit) {
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(t.card)
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("Active live trip", style = MaterialTheme.typography.bodyMedium, color = t.text)
+                                    Text(
+                                        "Auto-suggests new expenses & matching refunds",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = t.textMuted,
+                                    )
+                                }
+                                Switch(
+                                    checked = isLiveMode,
+                                    onCheckedChange = { checked ->
+                                        isLiveMode = checked
+                                        if (checked && hasEndDate && endEpochDay < today) {
+                                            hasEndDate = false
+                                        }
+                                    },
+                                )
+                            }
+                        }
+
+                        // Live mode backfill checkbox
+                        if (!isEdit && isLiveMode && liveEligibleSinceStart.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(t.card)
+                                    .clickable { includeLoggedSinceStart = !includeLoggedSinceStart }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Checkbox(
-                                    checked = checked,
-                                    onCheckedChange = { selectedPastIds[e.id] = it },
-                                    modifier = Modifier.size(34.dp),
+                                    checked = includeLoggedSinceStart,
+                                    onCheckedChange = { includeLoggedSinceStart = it },
                                 )
-                                Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Include ${liveEligibleSinceStart.size} expense${if (liveEligibleSinceStart.size == 1) "" else "s"} already logged since ${Dates.formatDayLabel(startEpochDay)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = t.text,
+                                )
+                            }
+                        }
+
+                        // Past dates smart checklist header
+                        if (!isEdit && !isLiveMode) {
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    "Matching entries",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = t.text,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (includeBuffer14d) t.accentSoft else t.cardAlt)
+                                        .clickable { includeBuffer14d = !includeBuffer14d }
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
                                     Text(
-                                        e.title,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = t.text,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        buildString {
-                                            append(Dates.formatDayLabel(e.epochDay))
-                                            if (isRef) append(" · ↩️ Refund")
-                                            else if (cat != null) append(" · ${cat.name}")
-                                        },
+                                        "±14d tickets & refunds",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (isRef) Palette.income else t.textMuted,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (includeBuffer14d) t.accentStrong else t.textMuted,
                                     )
                                 }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            if (pastCandidateWindow.isEmpty()) {
                                 Text(
-                                    (if (isRef) "+" else "") + fmtMoney(e.baseAmountMinor),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isRef) Palette.income else t.text,
-                                    modifier = Modifier.padding(end = 8.dp),
+                                    "No eligible expenses or refunds found in this date range.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = t.textMuted,
+                                    modifier = Modifier.padding(vertical = 8.dp),
                                 )
                             }
                         }
                     }
                 }
+
+                if (!isEdit && !isLiveMode && pastCandidateWindow.isNotEmpty()) {
+                    items(
+                        items = pastCandidateWindow,
+                        key = { it.entry.id },
+                        contentType = { "past_candidate" },
+                    ) { ew ->
+                        val e = ew.entry
+                        val isRef = e.type == EntryType.INCOME &&
+                            IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById)
+                        val checked = selectedPastIds[e.id] == true
+                        val cat = e.categoryId?.let { categoriesById[it] }
+                        val idx = pastCandidateWindow.indexOfFirst { it.entry.id == e.id }
+                        val shape = when {
+                            pastCandidateWindow.size == 1 -> RoundedCornerShape(16.dp)
+                            idx == 0 -> RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+                            idx == pastCandidateWindow.lastIndex -> RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
+                            else -> RoundedCornerShape(0.dp)
+                        }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(t.card)
+                                .clickable { selectedPastIds[e.id] = !checked }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { selectedPastIds[e.id] = it },
+                                modifier = Modifier.size(34.dp),
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    e.title,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = t.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    buildString {
+                                        append(Dates.formatDayLabel(e.epochDay))
+                                        if (isRef) append(" · ↩️ Refund")
+                                        else if (cat != null) append(" · ${cat.name}")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isRef) Palette.income else t.textMuted,
+                                )
+                            }
+                            Text(
+                                (if (isRef) "+" else "") + fmtMoney(e.baseAmountMinor),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isRef) Palette.income else t.text,
+                                modifier = Modifier.padding(end = 8.dp),
+                            )
+                        }
+                    }
+                }
             }
 
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(14.dp))
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(

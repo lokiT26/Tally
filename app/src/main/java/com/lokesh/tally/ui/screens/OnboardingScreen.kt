@@ -44,6 +44,7 @@ import com.lokesh.tally.util.MoneyFormat
 @Composable
 fun OnboardingScreen(
     initialUserName: String = "",
+    isSubmitting: Boolean = false,
     onExploreSample: (userName: String, enableSms: Boolean) -> Unit,
     onSkipForNow: (userName: String, spec: CurrencySpec, enableSms: Boolean) -> Unit,
     onCompleteSetup: (
@@ -115,6 +116,7 @@ fun OnboardingScreen(
                 }
 
                 TextButton(
+                    enabled = !isSubmitting,
                     onClick = { onSkipForNow(userName, spec, enableSmsAssistant) },
                     shape = RoundedCornerShape(50),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
@@ -162,7 +164,7 @@ fun OnboardingScreen(
                     .clip(RoundedCornerShape(20.dp))
                     .background(t.accentSoft)
                     .border(1.dp, t.accentStrong.copy(alpha = 0.24f), RoundedCornerShape(20.dp))
-                    .clickable { onExploreSample(userName, enableSmsAssistant) }
+                    .clickable(enabled = !isSubmitting) { onExploreSample(userName, enableSmsAssistant) }
                     .padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -483,6 +485,7 @@ fun OnboardingScreen(
 
             // Primary Action
             Button(
+                enabled = !isSubmitting,
                 onClick = {
                     onCompleteSetup(
                         userName,
@@ -502,17 +505,31 @@ fun OnboardingScreen(
                 shape = RoundedCornerShape(50),
                 colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
             ) {
-                Icon(
-                    Icons.Rounded.Check,
-                    null,
-                    tint = if (t.dark) Color(0xFF121214) else Color.White
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    "Get Started",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (t.dark) Color(0xFF121214) else Color.White
-                )
+                if (isSubmitting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.4.dp,
+                        color = if (t.dark) Color(0xFF121214) else Color.White,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "Setting up…",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (t.dark) Color(0xFF121214) else Color.White
+                    )
+                } else {
+                    Icon(
+                        Icons.Rounded.Check,
+                        null,
+                        tint = if (t.dark) Color(0xFF121214) else Color.White
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Get Started",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (t.dark) Color(0xFF121214) else Color.White
+                    )
+                }
             }
 
             Spacer(Modifier.height(14.dp))

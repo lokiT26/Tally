@@ -144,47 +144,89 @@ object AiAdvisorPrompts {
         }
 
         val hasAnyData = entries.isNotEmpty()
-        val windowEntries = entries.filter { it.epochDay in curStart..curEnd }
-        val prevEntries = entries.filter { it.epochDay in prevStart..prevEnd }
+        val essentialCatIds = activeCategories.filter { it.isEssential }.map { it.id }.toSet()
+        val cardIds = activeAccounts.filter { it.kind == AccountKind.CREDIT_CARD }.map { it.id }.toSet()
+
+        // Single O(N) partition pass over all entries
+        val windowEntries = ArrayList<LedgerEntry>()
+        val prevEntries = ArrayList<LedgerEntry>()
+        val cardEntriesById = HashMap<Long, MutableList<LedgerEntry>>(cardIds.size)
+        val dayNetSpendMap = HashMap<Long, Long>()
+        var rolling30Income = 0L
+        var rolling90Income = 0L
+        var earliestEntryDay = Long.MAX_VALUE
+        var essExp90Sum = 0L
+        var essExp90Count = 0
+        var anyExp90Sum = 0L
+        var anyExp90Count = 0
+        var essRef90 = 0L
+        var totRef90 = 0L
+        val start30 = todayEpochDay - 29L
+        val start90 = todayEpochDay - 89L
+
+        for (e in entries) {
+            val day = e.epochDay
+            if (day < earliestEntryDay) earliestEntryDay = day
+            val isRefundOrCredit = e.type == EntryType.INCOME &&
+                IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById)
+
+            if (day in curStart..curEnd) {
+                windowEntries.add(e)
+                when {
+                    e.type == EntryType.EXPENSE ->
+                        dayNetSpendMap[day] = (dayNetSpendMap[day] ?: 0L) + e.personalExpenseMinor
+                    isRefundOrCredit ->
+                        dayNetSpendMap[day] = (dayNetSpendMap[day] ?: 0L) - e.baseAmountMinor
+                }
+            }
+            if (day in prevStart..prevEnd) {
+                prevEntries.add(e)
+            }
+            if (e.type == EntryType.INCOME && !isRefundOrCredit) {
+                if (day in start90..todayEpochDay) {
+                    rolling90Income += e.baseAmountMinor
+                    if (day >= start30) rolling30Income += e.baseAmountMinor
+                }
+            }
+            if (day >= start90) {
+                if (e.type == EntryType.EXPENSE) {
+                    anyExp90Count++
+                    anyExp90Sum += e.personalExpenseMinor
+                    if (e.categoryId in essentialCatIds) {
+                        essExp90Count++
+                        essExp90Sum += e.personalExpenseMinor
+                    }
+                } else if (isRefundOrCredit) {
+                    totRef90 += e.baseAmountMinor
+                    if (e.categoryId in essentialCatIds) {
+                        essRef90 += e.baseAmountMinor
+                    }
+                }
+            }
+            if (cardIds.isNotEmpty()) {
+                val aId = e.accountId
+                if (aId != null && aId in cardIds) {
+                    cardEntriesById.getOrPut(aId) { ArrayList() }.add(e)
+                }
+                val tId = e.targetAccountId
+                if (tId != null && tId != aId && tId in cardIds) {
+                    cardEntriesById.getOrPut(tId) { ArrayList() }.add(e)
+                }
+            }
+        }
+        if (earliestEntryDay == Long.MAX_VALUE) earliestEntryDay = todayEpochDay
 
         val curStats = computeWindowStats(windowEntries, accountsById, activeCategories)
         val prevStats = computeWindowStats(prevEntries, accountsById, activeCategories)
 
-        val rolling30Income = entries
-            .filter {
-                it.epochDay in (todayEpochDay - 29L)..todayEpochDay &&
-                    it.type == EntryType.INCOME &&
-                    !IndianSmsEngine.isNonIncomeRefundOrCardCredit(it, accountsById)
-            }
-            .sumOf { it.baseAmountMinor }
-        val rolling90Income = entries
-            .filter {
-                it.epochDay in (todayEpochDay - 89L)..todayEpochDay &&
-                    it.type == EntryType.INCOME &&
-                    !IndianSmsEngine.isNonIncomeRefundOrCardCredit(it, accountsById)
-            }
-            .sumOf { it.baseAmountMinor }
-
-        val observedDaysInWindow = windowEntries.map { it.epochDay }.distinct().size
+        val observedDaysInWindow = windowEntries.mapTo(HashSet()) { it.epochDay }.size
         val elapsedForZeroDays = if (window == AiPromptWindow.THIS_MONTH) {
             windowDays.toInt()
         } else {
-            val earliest = entries.minOfOrNull { it.epochDay } ?: todayEpochDay
-            val effStart = maxOf(curStart, earliest)
+            val effStart = maxOf(curStart, earliestEntryDay)
             if (effStart <= curEnd) (curEnd - effStart + 1L).toInt() else 0
         }
-        val positiveSpendDays = windowEntries
-            .groupBy { it.epochDay }
-            .count { (_, dayEntries) ->
-                val net = dayEntries.sumOf { e ->
-                    when {
-                        e.type == EntryType.EXPENSE -> e.personalExpenseMinor
-                        IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById) -> -e.baseAmountMinor
-                        else -> 0L
-                    }
-                }
-                net > 0L
-            }
+        val positiveSpendDays = dayNetSpendMap.values.count { it > 0L }
         val zeroSpendDays = (elapsedForZeroDays - positiveSpendDays).coerceAtLeast(0)
 
         // Liquidity & Balance Snapshot
@@ -194,29 +236,27 @@ object AiAdvisorPrompts {
         val reservedFundsTotal = activeFunds.sumOf { it.allocatedMinor }
         val cardSummaries = activeAccounts
             .filter { it.kind == AccountKind.CREDIT_CARD }
-            .map { card -> TallyRepository.computeCreditCardSummary(card, entries, activeLoans, todayEpochDay) }
+            .map { card ->
+                TallyRepository.computeCreditCardSummary(
+                    card = card,
+                    allEntries = cardEntriesById[card.id].orEmpty(),
+                    activeEmis = activeLoans,
+                    todayEpochDay = todayEpochDay,
+                )
+            }
         val totalCardDues = cardSummaries.sumOf { it.account.cachedBalanceMinor.coerceAtLeast(0L) }
         val totalCardSurplus = cardSummaries.sumOf { it.creditSurplusMinor }
         val freeUnallocatedCash = liquidTotal - reservedFundsTotal - totalCardDues
 
         // Emergency Fund Runway (exact match to TallyViewModel 90-day Essential spend logic)
-        val essentialCatIds = activeCategories.filter { it.isEssential }.map { it.id }.toSet()
-        val anyExp90 = entries.filter { it.type == EntryType.EXPENSE && it.epochDay >= (todayEpochDay - 89L) }
-        val refunds90 = entries.filter {
-            IndianSmsEngine.isNonIncomeRefundOrCardCredit(it, accountsById) && it.epochDay >= (todayEpochDay - 89L)
-        }
-        val essExp90 = anyExp90.filter { it.categoryId in essentialCatIds }
-        val essRef90 = refunds90.filter { it.categoryId in essentialCatIds }.sumOf { it.baseAmountMinor }
-        val totRef90 = refunds90.sumOf { it.baseAmountMinor }
-        val earliestEntryDay = entries.minOfOrNull { it.epochDay } ?: todayEpochDay
-        val observedMonths90 = Dates.monthsBetweenInclusive(maxOf(earliestEntryDay, todayEpochDay - 89L), todayEpochDay)
+        val observedMonths90 = Dates.monthsBetweenInclusive(maxOf(earliestEntryDay, start90), todayEpochDay)
         val rollingMonthlyEssential = when {
-            essExp90.isNotEmpty() -> {
-                val netEss90 = (essExp90.sumOf { it.personalExpenseMinor } - essRef90).coerceAtLeast(0L)
+            essExp90Count > 0 -> {
+                val netEss90 = (essExp90Sum - essRef90).coerceAtLeast(0L)
                 (netEss90.toDouble() / observedMonths90.toDouble()).roundToLong()
             }
-            anyExp90.isNotEmpty() -> {
-                val netAll90 = (anyExp90.sumOf { it.personalExpenseMinor } - totRef90).coerceAtLeast(0L)
+            anyExp90Count > 0 -> {
+                val netAll90 = (anyExp90Sum - totRef90).coerceAtLeast(0L)
                 ((netAll90 * 65.0) / (100.0 * observedMonths90.toDouble())).roundToLong()
             }
             settings.useMonthlySpendCap && settings.monthlySpendCapMinor > 0L ->

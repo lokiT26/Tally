@@ -27,7 +27,9 @@ import com.lokesh.tally.util.StatementDraftStorage
 import com.lokesh.tally.util.StatementImportEngine
 import com.lokesh.tally.util.TimelineCalculator
 import com.lokesh.tally.util.TimelineSummary
+import com.lokesh.tally.util.TitleTagParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -117,10 +119,10 @@ data class DeletedStatementDraftUndo(
 data class StatementImportUiState(
     val isLoading: Boolean = false,
     val fileName: String = "",
-    val pendingPdfBytes: ByteArray? = null,
     val showPasswordDialog: Boolean = false,
     val passwordError: String? = null,
     val prepared: PreparedStatementImport? = null,
+    val editedRowIndices: Set<Int> = emptySet(),
     val activeDraftId: String? = null,
     val restoredKeepCurrentBalance: Boolean? = null,
     val createdAccountIdsInSession: Set<Long> = emptySet(),
@@ -209,6 +211,16 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     val pendingSmsItems = repo.pendingSmsItems.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val timelines = repo.timelines.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    val knownPeopleLower: StateFlow<Set<String>> = combine(
+        entriesWithItems,
+        people,
+    ) { entries, peopleList ->
+        TitleTagParser.collectKnownPeopleLower(entries, peopleList)
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    @OptIn(FlowPreview::class)
     val timelineSummaries: StateFlow<List<TimelineSummary>> = combine(
         timelines,
         entriesWithItems,
@@ -217,17 +229,15 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     ) { trips, entries, cats, accs ->
         val catsMap = cats.associateBy { it.id }
         val accsMap = accs.associateBy { it.id }
-        val today = Dates.todayEpochDay()
-        trips.map { t ->
-            TimelineCalculator.computeSummary(
-                timeline = t,
-                allEntries = entries,
-                categoriesById = catsMap,
-                accountsById = accsMap,
-                todayEpochDay = today,
-            )
-        }
+        TimelineCalculator.computeSummariesBatch(
+            timelines = trips,
+            allEntries = entries,
+            categoriesById = catsMap,
+            accountsById = accsMap,
+            todayEpochDay = Dates.todayEpochDay(),
+        )
     }
+        .debounce(16L)
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -240,12 +250,168 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     val savedStatementDrafts = MutableStateFlow<List<SavedStatementDraftSummary>>(emptyList())
     val backupBusyMessage = MutableStateFlow<String?>(null)
     private val backupRestoreMutex = Mutex()
+    private var pendingPdfBytes: ByteArray? = null
+
+    val isOnboardingSubmitting = MutableStateFlow(false)
+    private val onboardingMutex = Mutex()
+
+    // Retained QuickLog sheet state (survives rotation / external Camera Activity recreation)
+    val quickLogOpen = MutableStateFlow(false)
+    val quickLogEditingEntry = MutableStateFlow<EntryWithItems?>(null)
+    val quickLogPendingSms = MutableStateFlow<PendingSmsItem?>(null)
+    val quickLogPrefillType = MutableStateFlow<String?>(null)
+    internal var activeQuickLogState: com.lokesh.tally.ui.screens.QuickLogSessionState? = null
+
+    fun openQuickLog(
+        editing: EntryWithItems? = null,
+        pendingSms: PendingSmsItem? = null,
+        prefill: String? = null,
+    ) {
+        activeQuickLogState = null
+        quickLogEditingEntry.value = editing
+        quickLogPendingSms.value = pendingSms
+        quickLogPrefillType.value = prefill
+        quickLogOpen.value = true
+    }
+
+    fun closeQuickLog() {
+        quickLogOpen.value = false
+        quickLogEditingEntry.value = null
+        quickLogPendingSms.value = null
+        quickLogPrefillType.value = null
+        activeQuickLogState = null
+    }
+
+    fun setUserName(name: String) = viewModelScope.launch {
+        repo.settings.setUserName(name)
+    }
+
+    fun setPulseCardPreferences(
+        hourlyAuto: Boolean,
+        workHoursPerMonth: Int,
+        customHourlyMinor: Long,
+        showTodaySpend: Boolean,
+        showBudgetBar: Boolean,
+        showHourlyWorth: Boolean,
+        showTodayHours: Boolean,
+        showUnallocated: Boolean,
+        showSavingsRate: Boolean,
+        showZeroSpendDays: Boolean,
+    ) = viewModelScope.launch {
+        repo.settings.setPulseCardPreferences(
+            hourlyAuto = hourlyAuto,
+            workHoursPerMonth = workHoursPerMonth,
+            customHourlyMinor = customHourlyMinor,
+            showTodaySpend = showTodaySpend,
+            showBudgetBar = showBudgetBar,
+            showHourlyWorth = showHourlyWorth,
+            showTodayHours = showTodayHours,
+            showUnallocated = showUnallocated,
+            showSavingsRate = showSavingsRate,
+            showZeroSpendDays = showZeroSpendDays,
+        )
+    }
+
+    fun migrateLegacyPin(rawPin: String) = viewModelScope.launch {
+        withContext(NonCancellable) {
+            repo.settings.migratePinToSaltedV2(rawPin)
+        }
+    }
+
+    fun completeOnboardingExploreSample(userName: String, enableSms: Boolean) = viewModelScope.launch {
+        if (!onboardingMutex.tryLock()) return@launch
+        isOnboardingSubmitting.value = true
+        try {
+            withContext(NonCancellable) {
+                repo.seedRealisticSampleData(userName)
+                if (enableSms) {
+                    repo.settings.enableSmsTrackingFromNow(System.currentTimeMillis())
+                }
+            }
+        } finally {
+            isOnboardingSubmitting.value = false
+            onboardingMutex.unlock()
+        }
+    }
+
+    fun completeOnboardingSkip(userName: String, spec: CurrencySpec, enableSms: Boolean) = viewModelScope.launch {
+        if (!onboardingMutex.tryLock()) return@launch
+        isOnboardingSubmitting.value = true
+        try {
+            withContext(NonCancellable) {
+                repo.completeQuickSetup(
+                    userName = userName,
+                    currencySpec = spec,
+                    primaryBankName = "Primary Bank",
+                    primaryBankBalanceMinor = 0L,
+                    primaryBankLast4 = "",
+                    createPrimaryBank = !enableSms,
+                    addCreditCard = false,
+                    cardName = "",
+                    cardLimitMinor = 0L,
+                    cardBillingDay = 18,
+                    cardDueDay = 7,
+                    cardLast4 = "",
+                    emergencyInitialMinor = 0L,
+                    monthlySpendCapMinor = 30_000_00L,
+                    useMonthlyCap = false,
+                )
+                if (enableSms) {
+                    repo.settings.enableSmsTrackingFromNow(System.currentTimeMillis())
+                }
+            }
+        } finally {
+            isOnboardingSubmitting.value = false
+            onboardingMutex.unlock()
+        }
+    }
+
+    fun completeOnboardingQuickSetup(
+        userName: String,
+        spec: CurrencySpec,
+        bankName: String,
+        bankBalMinor: Long,
+        bankLast4: String,
+        hasManualBank: Boolean,
+        monthlyCapMinor: Long,
+        useCap: Boolean,
+        enableSms: Boolean,
+    ) = viewModelScope.launch {
+        if (!onboardingMutex.tryLock()) return@launch
+        isOnboardingSubmitting.value = true
+        try {
+            withContext(NonCancellable) {
+                repo.completeQuickSetup(
+                    userName = userName,
+                    currencySpec = spec,
+                    primaryBankName = bankName,
+                    primaryBankBalanceMinor = bankBalMinor,
+                    primaryBankLast4 = bankLast4,
+                    createPrimaryBank = hasManualBank || !enableSms,
+                    addCreditCard = false,
+                    cardName = "",
+                    cardLimitMinor = 0L,
+                    cardBillingDay = 18,
+                    cardDueDay = 7,
+                    cardLast4 = "",
+                    emergencyInitialMinor = 0L,
+                    monthlySpendCapMinor = monthlyCapMinor,
+                    useMonthlyCap = useCap,
+                )
+                if (enableSms) {
+                    repo.settings.enableSmsTrackingFromNow(System.currentTimeMillis())
+                }
+            }
+        } finally {
+            isOnboardingSubmitting.value = false
+            onboardingMutex.unlock()
+        }
+    }
 
     init {
         refreshSavedStatementDrafts()
         viewModelScope.launch {
-            repo.cleanupOrphanStatementCreatedAccounts()
-            repo.advanceOverdueRecurringRules()
+            repo.runStartupMaintenanceOnce()
         }
     }
 
@@ -330,9 +496,57 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             .onFailure { onComplete(false, null, "Restore failed") }
     }
 
+    private data class MetricsFinancialSettings(
+        val useMonthlySpendCap: Boolean,
+        val monthlySpendCapMinor: Long,
+        val hourlyWorthAuto: Boolean,
+        val hourlyWorthWorkHoursPerMonth: Int,
+        val hourlyWorthCustomMinor: Long,
+        val currencyCode: String,
+        val currencySymbol: String,
+        val minorDigits: Int,
+        val groupingStyle: String,
+        val symbolPrefix: Boolean,
+        val privacyBlur: Boolean,
+    ) {
+        fun toAppSettings(): AppSettings = AppSettings(
+            useMonthlySpendCap = useMonthlySpendCap,
+            monthlySpendCapMinor = monthlySpendCapMinor,
+            hourlyWorthAuto = hourlyWorthAuto,
+            hourlyWorthWorkHoursPerMonth = hourlyWorthWorkHoursPerMonth,
+            hourlyWorthCustomMinor = hourlyWorthCustomMinor,
+            currencyCode = currencyCode,
+            currencySymbol = currencySymbol,
+            minorDigits = minorDigits,
+            groupingStyle = groupingStyle,
+            symbolPrefix = symbolPrefix,
+            privacyBlur = privacyBlur,
+        )
+    }
+
+    private val metricsFinancialSettings: Flow<MetricsFinancialSettings> = settings
+        .map { s ->
+            val src = s ?: AppSettings()
+            MetricsFinancialSettings(
+                useMonthlySpendCap = src.useMonthlySpendCap,
+                monthlySpendCapMinor = src.monthlySpendCapMinor,
+                hourlyWorthAuto = src.hourlyWorthAuto,
+                hourlyWorthWorkHoursPerMonth = src.hourlyWorthWorkHoursPerMonth,
+                hourlyWorthCustomMinor = src.hourlyWorthCustomMinor,
+                currencyCode = src.currencyCode,
+                currencySymbol = src.currencySymbol,
+                minorDigits = src.minorDigits,
+                groupingStyle = src.groupingStyle,
+                symbolPrefix = src.symbolPrefix,
+                privacyBlur = src.privacyBlur,
+            )
+        }
+        .distinctUntilChanged()
+
+    @OptIn(FlowPreview::class)
     val metrics: StateFlow<DashboardMetrics> = combine(
         listOf(
-            settings,
+            metricsFinancialSettings,
             accounts,
             virtualFunds,
             investments,
@@ -345,7 +559,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         computeDashboardMetrics(
-            settings = arr[0] as? AppSettings ?: AppSettings(),
+            settings = (arr[0] as MetricsFinancialSettings).toAppSettings(),
             accounts = arr[1] as List<Account>,
             funds = arr[2] as List<VirtualFund>,
             investments = arr[3] as List<Investment>,
@@ -356,281 +570,9 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             rules = arr[8] as List<RecurringRule>,
         )
     }
+        .debounce(16L)
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, DashboardMetrics())
-
-    private fun computeDashboardMetrics(
-        settings: AppSettings,
-        accounts: List<Account>,
-        funds: List<VirtualFund>,
-        investments: List<Investment>,
-        categories: List<Category>,
-        people: List<Person>,
-        emiLoans: List<EmiLoan>,
-        entries: List<EntryWithItems>,
-        rules: List<RecurringRule>,
-    ): DashboardMetrics {
-        val today = Dates.todayEpochDay()
-        val nowYm = YearMonth.now()
-        val monthStart = nowYm.atDay(1).toEpochDay()
-        val monthEnd = nowYm.atEndOfMonth().toEpochDay()
-
-        val rawEntries = entries.map { it.entry }
-        val accountsById = accounts.associateBy { it.id }
-
-        val liquidTotal = accounts
-            .filter { AccountKind.isLiquid(it.kind) && it.includeInLiquid }
-            .sumOf { it.cachedBalanceMinor }
-
-        val reservedFundsTotal = funds.sumOf { it.allocatedMinor.coerceAtLeast(0L) }
-
-        val cardAccounts = accounts.filter { it.kind == AccountKind.CREDIT_CARD }
-        val cardSummaries = cardAccounts.map { card ->
-            TallyRepository.computeCreditCardSummary(card, rawEntries, emiLoans, today)
-        }
-        val totalCardDues = cardAccounts.sumOf { it.cachedBalanceMinor.coerceAtLeast(0L) }
-        val totalCardSurplus = cardAccounts.sumOf { (-it.cachedBalanceMinor).coerceAtLeast(0L) }
-
-        // Smart Credit Mode: unpaid card dues are deducted from free unallocated cash.
-        // Card credit surplus is intentionally NOT added to bank Unallocated cash and never masks another card's due.
-        val freeCash = liquidTotal - reservedFundsTotal - totalCardDues
-
-        var rawSpentToday = 0L
-        var rawRoutineSpentMonth = 0L
-        var rawTotalSpentMonth = 0L
-        var routineRefundsMonth = 0L
-        var totalRefundsMonth = 0L
-        var incomeMonth = 0L
-        var incomeRolling30d = 0L
-        var loanEmiMonth = 0L
-        var investBuyMonth = 0L
-        var investSellMonth = 0L
-        val netSpendByDayThisMonth = HashMap<Long, Long>()
-
-        for (e in rawEntries) {
-            val isNonIncomeRefund = com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById)
-            if (e.epochDay == today) {
-                when {
-                    e.type == EntryType.EXPENSE -> rawSpentToday += e.personalExpenseMinor
-                    isNonIncomeRefund -> rawSpentToday -= e.baseAmountMinor
-                }
-            }
-            if (e.type == EntryType.INCOME && !isNonIncomeRefund && e.epochDay in (today - 29L)..today) {
-                incomeRolling30d += e.baseAmountMinor
-            }
-            if (e.epochDay in monthStart..monthEnd) {
-                when (e.type) {
-                    EntryType.EXPENSE -> {
-                        rawTotalSpentMonth += e.personalExpenseMinor
-                        if (e.personalExpenseMinor > 0L && e.epochDay <= today) {
-                            netSpendByDayThisMonth[e.epochDay] = (netSpendByDayThisMonth[e.epochDay] ?: 0L) + e.personalExpenseMinor
-                        }
-                        // Goal-funded expenses do not consume routine monthly spend cap!
-                        if (e.virtualFundId == null) {
-                            rawRoutineSpentMonth += e.personalExpenseMinor
-                        }
-                    }
-                    EntryType.INCOME -> if (!isNonIncomeRefund) {
-                        incomeMonth += e.baseAmountMinor
-                    } else {
-                        totalRefundsMonth += e.baseAmountMinor
-                        if (e.virtualFundId == null) {
-                            routineRefundsMonth += e.baseAmountMinor
-                        }
-                        if (e.baseAmountMinor > 0L && e.epochDay <= today) {
-                            netSpendByDayThisMonth[e.epochDay] = (netSpendByDayThisMonth[e.epochDay] ?: 0L) - e.baseAmountMinor
-                        }
-                    }
-                    EntryType.LOAN_EMI_PAYMENT -> loanEmiMonth += e.baseAmountMinor
-                    EntryType.INVEST_BUY -> investBuyMonth += e.baseAmountMinor
-                    EntryType.INVEST_SELL -> investSellMonth += e.baseAmountMinor
-                }
-            }
-        }
-        val spentToday = rawSpentToday.coerceAtLeast(0L)
-        val routineSpentMonth = (rawRoutineSpentMonth - routineRefundsMonth).coerceAtLeast(0L)
-        val totalSpentMonth = (rawTotalSpentMonth - totalRefundsMonth).coerceAtLeast(0L)
-        val investedMonth = (investBuyMonth - investSellMonth).coerceAtLeast(0L)
-
-        val daysLeft = Dates.daysRemainingInMonth()
-        val (safeLeft, safeTarget, ratio) = if (settings.useMonthlySpendCap && settings.monthlySpendCapMinor > 0L) {
-            val tgt = settings.monthlySpendCapMinor
-            val left = tgt - routineSpentMonth
-            val r = (left.toFloat() / tgt.toFloat()).coerceIn(0f, 1f)
-            Triple(left, tgt, r)
-        } else {
-            val basePool = (freeCash + routineSpentMonth).coerceAtLeast(1L)
-            val r = (freeCash.toFloat() / basePool.toFloat()).coerceIn(0f, 1f)
-            Triple(freeCash, basePool, r)
-        }
-        val dailyPace = (safeLeft.coerceAtLeast(0L) / daysLeft.toLong())
-
-        // Emergency Fund Runway from rolling 90-day Essential spend (net of refunds; with safe fallbacks)
-        val essentialCatIds = categories.filter { it.isEssential }.map { it.id }.toSet()
-        val anyExpenseEntries90 = rawEntries.filter {
-            it.type == EntryType.EXPENSE && it.epochDay >= (today - 89L)
-        }
-        val refundEntries90 = rawEntries.filter {
-            com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(it, accountsById) &&
-                it.epochDay >= (today - 89L)
-        }
-        val essentialEntries90 = anyExpenseEntries90.filter { it.categoryId in essentialCatIds }
-        val essentialRefund90Minor = refundEntries90
-            .filter { it.categoryId in essentialCatIds }
-            .sumOf { it.baseAmountMinor }
-        val totalRefund90Minor = refundEntries90.sumOf { it.baseAmountMinor }
-        val earliestEntryDay = rawEntries.minOfOrNull { it.epochDay } ?: today
-        val observedMonths = Dates.monthsBetweenInclusive(maxOf(earliestEntryDay, today - 89L), today)
-        val rollingMonthlyEssential = when {
-            essentialEntries90.isNotEmpty() -> {
-                val netEss90 = (essentialEntries90.sumOf { it.personalExpenseMinor } - essentialRefund90Minor).coerceAtLeast(0L)
-                (netEss90.toDouble() / observedMonths.toDouble()).roundToLong()
-            }
-            anyExpenseEntries90.isNotEmpty() -> {
-                val netAll90 = (anyExpenseEntries90.sumOf { it.personalExpenseMinor } - totalRefund90Minor).coerceAtLeast(0L)
-                ((netAll90 * 65.0) / (100.0 * observedMonths.toDouble())).roundToLong()
-            }
-            settings.useMonthlySpendCap && settings.monthlySpendCapMinor > 0L ->
-                (settings.monthlySpendCapMinor * 65L) / 100L
-            else -> 0L
-        }
-
-        val emergencyFunds = funds.filter { it.fundType == FundType.EMERGENCY }
-        val emergencyTotal = emergencyFunds.sumOf { it.allocatedMinor }
-        val emergencyTargetMonths = emergencyFunds.firstOrNull()?.targetRunwayMonths ?: 6f
-        val runwayMonths = if (rollingMonthlyEssential > 0L && emergencyTotal > 0L) {
-            emergencyTotal.toFloat() / rollingMonthlyEssential.toFloat()
-        } else 0f
-
-        val hourlyWorthMinor = HourlyWorth.computeHourlyWorthMinor(
-            autoFromIncome = settings.hourlyWorthAuto,
-            workHoursPerMonth = settings.hourlyWorthWorkHoursPerMonth,
-            customHourlyMinor = settings.hourlyWorthCustomMinor,
-            incomeThisMonthMinor = incomeMonth,
-            incomeRolling30dMinor = incomeRolling30d,
-            recurringMonthlyIncomeMinor = 0L,
-            scaleFactor = settings.currencySpec.scaleFactor,
-        )
-
-        val routineOutflowMonth = routineSpentMonth + loanEmiMonth
-        val savingsRatePct: Int? = if (incomeMonth > 0L) {
-            (((incomeMonth - routineOutflowMonth).coerceAtLeast(0L).toFloat() / incomeMonth.toFloat()) * 100f).roundToInt()
-        } else null
-
-        val activeMonthStart = if (rawEntries.isEmpty()) today + 1L else maxOf(monthStart, earliestEntryDay)
-        val positiveSpendDaysCount = netSpendByDayThisMonth.count { (day, netAmt) -> day >= activeMonthStart && netAmt > 0L }
-        val zeroSpendDays = if (activeMonthStart <= today) {
-            ((today - activeMonthStart + 1L).toInt() - positiveSpendDaysCount).coerceAtLeast(0)
-        } else 0
-
-        val invPrinTotal = investments.sumOf { it.investedPrincipalMinor }
-        val invValTotal = invPrinTotal
-
-        val receivables = people.filter { it.netBalanceMinor > 0L }.sumOf { it.netBalanceMinor }
-        val payables = people.filter { it.netBalanceMinor < 0L }.sumOf { -it.netBalanceMinor }
-        val standaloneLoansRem = emiLoans
-            .filter { it.active && it.kind == "STANDALONE_LOAN" }
-            .sumOf { it.remainingPrincipalMinor }
-        val cardEmiRem = emiLoans
-            .filter { it.active && it.kind == "CARD_EMI" }
-            .sumOf { it.remainingPrincipalMinor }
-
-        val trueNetWorth = (liquidTotal + invPrinTotal + receivables + totalCardSurplus) -
-            (totalCardDues + cardEmiRem + standaloneLoansRem + payables)
-
-        // Build Upcoming items (Card bills with unpaid statement due, Recurring rules within 16 days, Standalone/Card EMIs within 16 days)
-        val upcoming = buildList {
-            for (cs in cardSummaries) {
-                val due = cs.nextDueEpochDay ?: continue
-                // When a card has a billing cycle, only unpaid statement balance is due (new unbilled swipes wait for next statement)
-                val dueAmt = if (cs.account.billingDayOfMonth != null) cs.statementDueMinor else cs.account.cachedBalanceMinor
-                if (dueAmt > 0L && (due - today) in -31L..5L) {
-                    val last4 = cs.account.last4Digits.takeIf { it.isNotBlank() }?.let { " ••$it" }.orEmpty()
-                    val unbilledHint = if (cs.unbilledMinor > 0L) {
-                        " · Unbilled ${MoneyFormat.formatCompact(cs.unbilledMinor, settings.currencySpec, masked = settings.privacyBlur)}"
-                    } else ""
-                    add(
-                        UpcomingDueItem(
-                            key = "card_${cs.account.id}",
-                            title = "${cs.account.name} Bill",
-                            subtitle = "💳$last4$unbilledHint",
-                            amountMinor = dueAmt,
-                            dueEpochDay = due,
-                            isCreditCardBill = true,
-                            cardId = cs.account.id,
-                        )
-                    )
-                }
-            }
-            for (r in rules) {
-                if (r.active && (r.nextEpochDay - today) in -2L..3L) {
-                    val ruleTag = when (r.entryType) {
-                        EntryType.INVEST_BUY -> "📈 SIP reminder"
-                        EntryType.INCOME -> "💰 Income reminder"
-                        else -> "🔔 Bill reminder"
-                    }
-                    add(
-                        UpcomingDueItem(
-                            key = "rule_${r.id}",
-                            title = r.title,
-                            subtitle = "$ruleTag · ${r.frequency.lowercase().replaceFirstChar { it.uppercase() }}",
-                            amountMinor = r.amountMinor,
-                            dueEpochDay = r.nextEpochDay,
-                            ruleId = r.id,
-                        )
-                    )
-                }
-            }
-            for (loan in emiLoans) {
-                if (loan.active && (loan.nextDueEpochDay - today) in -2L..3L) {
-                    add(
-                        UpcomingDueItem(
-                            key = "emi_${loan.id}",
-                            title = "${loan.title} (${loan.paidMonths + 1}/${loan.totalMonths})",
-                            subtitle = if (loan.kind == "CARD_EMI") "💳 Card EMI" else "🏦 Loan EMI",
-                            amountMinor = loan.monthlyInstallmentMinor,
-                            dueEpochDay = loan.nextDueEpochDay,
-                            emiLoanId = loan.id,
-                        )
-                    )
-                }
-            }
-        }.sortedBy { it.dueEpochDay }
-
-        return DashboardMetrics(
-            totalLiquidMinor = liquidTotal,
-            totalReservedFundsMinor = reservedFundsTotal,
-            totalCardDuesMinor = totalCardDues,
-            totalCardCreditSurplusMinor = totalCardSurplus,
-            freeUnallocatedCashMinor = freeCash,
-            useMonthlyBudget = settings.useMonthlySpendCap && settings.monthlySpendCapMinor > 0L,
-            monthlyBudgetMinor = settings.monthlySpendCapMinor,
-            safeToSpendRemainingMinor = safeLeft,
-            safeToSpendTargetMinor = safeTarget,
-            safeToSpendRemainingRatio = ratio,
-            dailyPaceMinor = dailyPace,
-            spentTodayMinor = spentToday,
-            routineSpentThisMonthMinor = routineSpentMonth,
-            totalSpentThisMonthMinor = totalSpentMonth,
-            incomeThisMonthMinor = incomeMonth,
-            investedThisMonthMinor = investedMonth,
-            totalInvestmentsValueMinor = invValTotal,
-            totalInvestmentsPrincipalMinor = invPrinTotal,
-            totalReceivablesMinor = receivables,
-            totalPayablesMinor = payables,
-            totalStandaloneLoanRemainingMinor = standaloneLoansRem,
-            trueNetWorthMinor = trueNetWorth,
-            emergencyFundMinor = emergencyTotal,
-            emergencyTargetMonths = emergencyTargetMonths,
-            rollingMonthlyEssentialMinor = rollingMonthlyEssential,
-            emergencyRunwayMonths = runwayMonths,
-            hourlyWorthMinor = hourlyWorthMinor,
-            savingsRatePercent = savingsRatePct,
-            zeroSpendDaysThisMonth = zeroSpendDays,
-            creditCards = cardSummaries,
-            upcomingItems = upcoming,
-        )
-    }
 
     // ---------- UI Intents ----------
 
@@ -1061,23 +1003,24 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         }
         when (outcome) {
             is PdfStatementParseOutcome.PasswordRequired -> {
+                pendingPdfBytes = bytes
                 statementImportState.value = StatementImportUiState(
                     isLoading = false,
                     fileName = cleanName,
-                    pendingPdfBytes = bytes,
                     showPasswordDialog = true,
                 )
             }
             is PdfStatementParseOutcome.WrongPassword -> {
+                pendingPdfBytes = bytes
                 statementImportState.value = StatementImportUiState(
                     isLoading = false,
                     fileName = cleanName,
-                    pendingPdfBytes = bytes,
                     showPasswordDialog = true,
                     passwordError = "Incorrect password. Please try again.",
                 )
             }
             is PdfStatementParseOutcome.Success -> {
+                pendingPdfBytes = null
                 val prepared = repo.preparePdfStatementImport(outcome.statement)
                 statementImportState.value = StatementImportUiState(
                     isLoading = false,
@@ -1086,6 +1029,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             is PdfStatementParseOutcome.ParseError -> {
+                pendingPdfBytes = null
                 statementImportState.value = StatementImportUiState()
                 onError(outcome.message)
             }
@@ -1097,7 +1041,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         onError: (String) -> Unit,
     ) = viewModelScope.launch {
         val current = statementImportState.value
-        val bytes = current.pendingPdfBytes ?: return@launch
+        val bytes = pendingPdfBytes ?: return@launch
         val app = getApplication<Application>()
         val spec = settings.value?.currencySpec ?: CurrencySpec.INR
         statementImportState.value = current.copy(isLoading = true, passwordError = null)
@@ -1115,20 +1059,50 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             is PdfStatementParseOutcome.Success -> {
+                pendingPdfBytes = null
                 val prepared = repo.preparePdfStatementImport(outcome.statement)
                 statementImportState.value = StatementImportUiState(
                     isLoading = false,
                     fileName = current.fileName,
-                    pendingPdfBytes = null,
                     showPasswordDialog = false,
                     prepared = prepared,
                 )
             }
             is PdfStatementParseOutcome.ParseError -> {
+                pendingPdfBytes = null
                 statementImportState.value = StatementImportUiState()
                 onError(outcome.message)
             }
         }
+    }
+
+    fun updateStatementRow(rowIdx: Int, transform: (PreparedStatementRow) -> PreparedStatementRow) {
+        val cur = statementImportState.value
+        val prep = cur.prepared ?: return
+        val newRows = prep.rows.map { if (it.rowIndex == rowIdx) transform(it) else it }
+        statementImportState.value = cur.copy(
+            prepared = prep.copy(
+                rows = newRows,
+                selectedCount = newRows.count { it.selected },
+            ),
+            editedRowIndices = cur.editedRowIndices + rowIdx,
+            hasSessionChanges = true,
+        )
+    }
+
+    fun setStatementRowsSelected(rowIndices: Set<Int>, selected: Boolean) {
+        if (rowIndices.isEmpty()) return
+        val cur = statementImportState.value
+        val prep = cur.prepared ?: return
+        val newRows = prep.rows.map { r -> if (r.rowIndex in rowIndices) r.copy(selected = selected) else r }
+        statementImportState.value = cur.copy(
+            prepared = prep.copy(
+                rows = newRows,
+                selectedCount = newRows.count { it.selected },
+            ),
+            editedRowIndices = cur.editedRowIndices + rowIndices,
+            hasSessionChanges = true,
+        )
     }
 
     fun markStatementSessionEdited() {
@@ -1144,7 +1118,8 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         toEpochDay: Long?,
     ) = viewModelScope.launch {
         val current = statementImportState.value
-        val stmt = current.prepared?.statement ?: return@launch
+        val prevPrepared = current.prepared ?: return@launch
+        val stmt = prevPrepared.statement
         statementImportState.value = current.copy(isLoading = true)
         val updated = repo.preparePdfStatementImport(
             statement = stmt,
@@ -1152,9 +1127,22 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             fromEpochDay = fromEpochDay,
             toEpochDay = toEpochDay,
         )
-        statementImportState.value = current.copy(
+        val latest = statementImportState.value
+        val mergedRows = mergeEditedStatementRows(
+            previousRows = latest.prepared?.rows ?: prevPrepared.rows,
+            editedRowIndices = latest.editedRowIndices,
+            previousStatementAccountId = prevPrepared.matchedAccountId,
+            newlyPreparedRows = updated.rows,
+            newStatementAccountId = updated.matchedAccountId,
+        )
+        statementImportState.value = latest.copy(
             isLoading = false,
-            prepared = updated,
+            prepared = updated.copy(
+                rows = mergedRows,
+                newCount = mergedRows.count { it.duplicateStatus == com.lokesh.tally.util.StatementDuplicateStatus.NONE },
+                duplicateCount = mergedRows.count { it.duplicateStatus != com.lokesh.tally.util.StatementDuplicateStatus.NONE },
+                selectedCount = mergedRows.count { it.selected },
+            ),
             hasSessionChanges = true,
         )
     }
@@ -1166,6 +1154,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         onCreated: (String) -> Unit = {},
     ) = viewModelScope.launch {
         val current = statementImportState.value
+        val prevPrepared = current.prepared
         val newId = repo.createAccountForStatementImport(
             statement = statement,
             customName = customName,
@@ -1174,14 +1163,29 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         val updated = repo.preparePdfStatementImport(
             statement = statement,
             overrideAccountId = newId,
-            fromEpochDay = current.prepared?.fromEpochDay,
-            toEpochDay = current.prepared?.toEpochDay,
+            fromEpochDay = prevPrepared?.fromEpochDay,
+            toEpochDay = prevPrepared?.toEpochDay,
         )
-        statementImportState.value = current.copy(
+        val latest = statementImportState.value
+        val mergedRows = if (prevPrepared != null) {
+            mergeEditedStatementRows(
+                previousRows = latest.prepared?.rows ?: prevPrepared.rows,
+                editedRowIndices = latest.editedRowIndices,
+                previousStatementAccountId = prevPrepared.matchedAccountId,
+                newlyPreparedRows = updated.rows,
+                newStatementAccountId = updated.matchedAccountId,
+            )
+        } else updated.rows
+        statementImportState.value = latest.copy(
             isLoading = false,
-            prepared = updated,
+            prepared = updated.copy(
+                rows = mergedRows,
+                newCount = mergedRows.count { it.duplicateStatus == com.lokesh.tally.util.StatementDuplicateStatus.NONE },
+                duplicateCount = mergedRows.count { it.duplicateStatus != com.lokesh.tally.util.StatementDuplicateStatus.NONE },
+                selectedCount = mergedRows.count { it.selected },
+            ),
             restoredKeepCurrentBalance = null,
-            createdAccountIdsInSession = current.createdAccountIdsInSession + newId,
+            createdAccountIdsInSession = latest.createdAccountIdsInSession + newId,
             hasSessionChanges = true,
         )
         onCreated(customName.trim().ifBlank { statement.institutionName })
@@ -1279,6 +1283,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             StatementDraftStorage.deleteDraft(getApplication(), activeDraftId)
             refreshSavedStatementDrafts()
         }
+        pendingPdfBytes = null
         statementImportState.value = StatementImportUiState()
         onCommitted(result, selectedRows.size)
     }
@@ -1420,10 +1425,372 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     fun dismissStatementImport(discarded: Boolean = true) {
         val current = statementImportState.value
         val candidates = current.createdAccountIdsInSession + listOfNotNull(current.prepared?.matchedAccountId)
+        pendingPdfBytes = null
         statementImportState.value = StatementImportUiState()
         if (discarded && candidates.isNotEmpty()) {
             viewModelScope.launch {
                 repo.cleanupOrphanStatementCreatedAccounts(candidates)
+            }
+        }
+    }
+
+    companion object {
+        internal fun computeDashboardMetrics(
+            settings: AppSettings,
+            accounts: List<Account>,
+            funds: List<VirtualFund>,
+            investments: List<Investment>,
+            categories: List<Category>,
+            people: List<Person>,
+            emiLoans: List<EmiLoan>,
+            entries: List<EntryWithItems>,
+            rules: List<RecurringRule>,
+            todayEpochDay: Long = Dates.todayEpochDay(),
+            nowYm: YearMonth = YearMonth.now(),
+        ): DashboardMetrics {
+            val today = todayEpochDay
+            val monthStart = nowYm.atDay(1).toEpochDay()
+            val monthEnd = nowYm.atEndOfMonth().toEpochDay()
+            val start30 = today - 29L
+            val start90 = today - 89L
+
+            val accountsById = accounts.associateBy { it.id }
+            val essentialCatIds = categories.filter { it.isEssential }.map { it.id }.toSet()
+
+            var liquidTotal = 0L
+            var totalCardDues = 0L
+            var totalCardSurplus = 0L
+            val cardAccounts = ArrayList<Account>()
+            val cardIds = HashSet<Long>()
+            for (acc in accounts) {
+                if (acc.kind == AccountKind.CREDIT_CARD) {
+                    cardAccounts.add(acc)
+                    cardIds.add(acc.id)
+                    if (acc.cachedBalanceMinor > 0L) totalCardDues += acc.cachedBalanceMinor
+                    else if (acc.cachedBalanceMinor < 0L) totalCardSurplus += -acc.cachedBalanceMinor
+                } else if (AccountKind.isLiquid(acc.kind) && acc.includeInLiquid) {
+                    liquidTotal += acc.cachedBalanceMinor
+                }
+            }
+
+            var reservedFundsTotal = 0L
+            var emergencyTotal = 0L
+            var emergencyTargetMonths: Float? = null
+            for (f in funds) {
+                reservedFundsTotal += f.allocatedMinor.coerceAtLeast(0L)
+                if (f.fundType == FundType.EMERGENCY) {
+                    emergencyTotal += f.allocatedMinor
+                    if (emergencyTargetMonths == null) emergencyTargetMonths = f.targetRunwayMonths
+                }
+            }
+            val freeCash = liquidTotal - reservedFundsTotal - totalCardDues
+
+            // Single O(N) pass over entries
+            var rawSpentToday = 0L
+            var rawRoutineSpentMonth = 0L
+            var rawTotalSpentMonth = 0L
+            var routineRefundsMonth = 0L
+            var totalRefundsMonth = 0L
+            var incomeMonth = 0L
+            var incomeRolling30d = 0L
+            var loanEmiMonth = 0L
+            var investBuyMonth = 0L
+            var investSellMonth = 0L
+            var essExp90Sum = 0L
+            var essExp90Count = 0
+            var anyExp90Sum = 0L
+            var anyExp90Count = 0
+            var essRef90Sum = 0L
+            var totRef90Sum = 0L
+            var earliestEntryDay = Long.MAX_VALUE
+            val netSpendByDayThisMonth = HashMap<Long, Long>()
+            val cardEntriesById = HashMap<Long, MutableList<LedgerEntry>>(cardIds.size)
+
+            for (ew in entries) {
+                val e = ew.entry
+                val day = e.epochDay
+                if (day < earliestEntryDay) earliestEntryDay = day
+
+                val isNonIncomeRefund = e.type == EntryType.INCOME &&
+                    com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById)
+
+                if (day == today) {
+                    when {
+                        e.type == EntryType.EXPENSE -> rawSpentToday += e.personalExpenseMinor
+                        isNonIncomeRefund -> rawSpentToday -= e.baseAmountMinor
+                    }
+                }
+                if (e.type == EntryType.INCOME && !isNonIncomeRefund && day in start30..today) {
+                    incomeRolling30d += e.baseAmountMinor
+                }
+                if (day >= start90) {
+                    if (e.type == EntryType.EXPENSE) {
+                        anyExp90Count++
+                        anyExp90Sum += e.personalExpenseMinor
+                        if (e.categoryId in essentialCatIds) {
+                            essExp90Count++
+                            essExp90Sum += e.personalExpenseMinor
+                        }
+                    } else if (isNonIncomeRefund) {
+                        totRef90Sum += e.baseAmountMinor
+                        if (e.categoryId in essentialCatIds) {
+                            essRef90Sum += e.baseAmountMinor
+                        }
+                    }
+                }
+                if (day in monthStart..monthEnd) {
+                    when (e.type) {
+                        EntryType.EXPENSE -> {
+                            rawTotalSpentMonth += e.personalExpenseMinor
+                            if (e.personalExpenseMinor > 0L && day <= today) {
+                                netSpendByDayThisMonth[day] = (netSpendByDayThisMonth[day] ?: 0L) + e.personalExpenseMinor
+                            }
+                            if (e.virtualFundId == null) {
+                                rawRoutineSpentMonth += e.personalExpenseMinor
+                            }
+                        }
+                        EntryType.INCOME -> if (!isNonIncomeRefund) {
+                            incomeMonth += e.baseAmountMinor
+                        } else {
+                            totalRefundsMonth += e.baseAmountMinor
+                            if (e.virtualFundId == null) {
+                                routineRefundsMonth += e.baseAmountMinor
+                            }
+                            if (e.baseAmountMinor > 0L && day <= today) {
+                                netSpendByDayThisMonth[day] = (netSpendByDayThisMonth[day] ?: 0L) - e.baseAmountMinor
+                            }
+                        }
+                        EntryType.LOAN_EMI_PAYMENT -> loanEmiMonth += e.baseAmountMinor
+                        EntryType.INVEST_BUY -> investBuyMonth += e.baseAmountMinor
+                        EntryType.INVEST_SELL -> investSellMonth += e.baseAmountMinor
+                    }
+                }
+                if (cardIds.isNotEmpty()) {
+                    val aId = e.accountId
+                    if (aId != null && aId in cardIds) {
+                        cardEntriesById.getOrPut(aId) { ArrayList() }.add(e)
+                    }
+                    val tId = e.targetAccountId
+                    if (tId != null && tId != aId && tId in cardIds) {
+                        cardEntriesById.getOrPut(tId) { ArrayList() }.add(e)
+                    }
+                }
+            }
+            val resolvedEarliestDay = if (earliestEntryDay == Long.MAX_VALUE) today else earliestEntryDay
+
+            val cardSummaries = cardAccounts.map { card ->
+                TallyRepository.computeCreditCardSummary(
+                    card = card,
+                    allEntries = cardEntriesById[card.id].orEmpty(),
+                    activeEmis = emiLoans,
+                    todayEpochDay = today,
+                )
+            }
+
+            val spentToday = rawSpentToday.coerceAtLeast(0L)
+            val routineSpentMonth = (rawRoutineSpentMonth - routineRefundsMonth).coerceAtLeast(0L)
+            val totalSpentMonth = (rawTotalSpentMonth - totalRefundsMonth).coerceAtLeast(0L)
+            val investedMonth = (investBuyMonth - investSellMonth).coerceAtLeast(0L)
+
+            val daysLeft = (nowYm.atEndOfMonth().toEpochDay() - today + 1L).coerceAtLeast(1L)
+            val (safeLeft, safeTarget, ratio) = if (settings.useMonthlySpendCap && settings.monthlySpendCapMinor > 0L) {
+                val tgt = settings.monthlySpendCapMinor
+                val left = tgt - routineSpentMonth
+                val r = (left.toFloat() / tgt.toFloat()).coerceIn(0f, 1f)
+                Triple(left, tgt, r)
+            } else {
+                val basePool = (freeCash + routineSpentMonth).coerceAtLeast(1L)
+                val r = (freeCash.toFloat() / basePool.toFloat()).coerceIn(0f, 1f)
+                Triple(freeCash, basePool, r)
+            }
+            val dailyPace = (safeLeft.coerceAtLeast(0L) / daysLeft)
+
+            val observedMonths = Dates.monthsBetweenInclusive(maxOf(resolvedEarliestDay, start90), today)
+            val rollingMonthlyEssential = when {
+                essExp90Count > 0 -> {
+                    val netEss90 = (essExp90Sum - essRef90Sum).coerceAtLeast(0L)
+                    (netEss90.toDouble() / observedMonths.toDouble()).roundToLong()
+                }
+                anyExp90Count > 0 -> {
+                    val netAll90 = (anyExp90Sum - totRef90Sum).coerceAtLeast(0L)
+                    ((netAll90 * 65.0) / (100.0 * observedMonths.toDouble())).roundToLong()
+                }
+                settings.useMonthlySpendCap && settings.monthlySpendCapMinor > 0L ->
+                    (settings.monthlySpendCapMinor * 65L) / 100L
+                else -> 0L
+            }
+
+            val runwayMonths = if (rollingMonthlyEssential > 0L && emergencyTotal > 0L) {
+                emergencyTotal.toFloat() / rollingMonthlyEssential.toFloat()
+            } else 0f
+
+            val hourlyWorthMinor = HourlyWorth.computeHourlyWorthMinor(
+                autoFromIncome = settings.hourlyWorthAuto,
+                workHoursPerMonth = settings.hourlyWorthWorkHoursPerMonth,
+                customHourlyMinor = settings.hourlyWorthCustomMinor,
+                incomeThisMonthMinor = incomeMonth,
+                incomeRolling30dMinor = incomeRolling30d,
+                recurringMonthlyIncomeMinor = 0L,
+                scaleFactor = settings.currencySpec.scaleFactor,
+            )
+
+            val routineOutflowMonth = routineSpentMonth + loanEmiMonth
+            val savingsRatePct: Int? = if (incomeMonth > 0L) {
+                (((incomeMonth - routineOutflowMonth).coerceAtLeast(0L).toFloat() / incomeMonth.toFloat()) * 100f).roundToInt()
+            } else null
+
+            val activeMonthStart = if (entries.isEmpty()) today + 1L else maxOf(monthStart, resolvedEarliestDay)
+            val positiveSpendDaysCount = netSpendByDayThisMonth.count { (day, netAmt) -> day >= activeMonthStart && netAmt > 0L }
+            val zeroSpendDays = if (activeMonthStart <= today) {
+                ((today - activeMonthStart + 1L).toInt() - positiveSpendDaysCount).coerceAtLeast(0)
+            } else 0
+
+            val invPrinTotal = investments.sumOf { it.investedPrincipalMinor }
+            val invValTotal = invPrinTotal
+
+            var receivables = 0L
+            var payables = 0L
+            for (p in people) {
+                if (p.netBalanceMinor > 0L) receivables += p.netBalanceMinor
+                else if (p.netBalanceMinor < 0L) payables += -p.netBalanceMinor
+            }
+            var standaloneLoansRem = 0L
+            var cardEmiRem = 0L
+            for (loan in emiLoans) {
+                if (!loan.active) continue
+                if (loan.kind == "STANDALONE_LOAN") standaloneLoansRem += loan.remainingPrincipalMinor
+                else if (loan.kind == "CARD_EMI") cardEmiRem += loan.remainingPrincipalMinor
+            }
+
+            val trueNetWorth = (liquidTotal + invPrinTotal + receivables + totalCardSurplus) -
+                (totalCardDues + cardEmiRem + standaloneLoansRem + payables)
+
+            val upcoming = buildList {
+                for (cs in cardSummaries) {
+                    val due = cs.nextDueEpochDay ?: continue
+                    val dueAmt = if (cs.account.billingDayOfMonth != null) cs.statementDueMinor else cs.account.cachedBalanceMinor
+                    if (dueAmt > 0L && (due - today) in -31L..5L) {
+                        val last4 = cs.account.last4Digits.takeIf { it.isNotBlank() }?.let { " ••$it" }.orEmpty()
+                        val unbilledHint = if (cs.unbilledMinor > 0L) {
+                            " · Unbilled ${MoneyFormat.formatCompact(cs.unbilledMinor, settings.currencySpec, masked = settings.privacyBlur)}"
+                        } else ""
+                        add(
+                            UpcomingDueItem(
+                                key = "card_${cs.account.id}",
+                                title = "${cs.account.name} Bill",
+                                subtitle = "💳$last4$unbilledHint",
+                                amountMinor = dueAmt,
+                                dueEpochDay = due,
+                                isCreditCardBill = true,
+                                cardId = cs.account.id,
+                            )
+                        )
+                    }
+                }
+                for (r in rules) {
+                    if (r.active && (r.nextEpochDay - today) in -2L..3L) {
+                        val ruleTag = when (r.entryType) {
+                            EntryType.INVEST_BUY -> "📈 SIP reminder"
+                            EntryType.INCOME -> "💰 Income reminder"
+                            else -> "🔔 Bill reminder"
+                        }
+                        add(
+                            UpcomingDueItem(
+                                key = "rule_${r.id}",
+                                title = r.title,
+                                subtitle = "$ruleTag · ${r.frequency.lowercase().replaceFirstChar { it.uppercase() }}",
+                                amountMinor = r.amountMinor,
+                                dueEpochDay = r.nextEpochDay,
+                                ruleId = r.id,
+                            )
+                        )
+                    }
+                }
+                for (loan in emiLoans) {
+                    if (loan.active && (loan.nextDueEpochDay - today) in -2L..3L) {
+                        add(
+                            UpcomingDueItem(
+                                key = "emi_${loan.id}",
+                                title = "${loan.title} (${loan.paidMonths + 1}/${loan.totalMonths})",
+                                subtitle = if (loan.kind == "CARD_EMI") "💳 Card EMI" else "🏦 Loan EMI",
+                                amountMinor = loan.monthlyInstallmentMinor,
+                                dueEpochDay = loan.nextDueEpochDay,
+                                emiLoanId = loan.id,
+                            )
+                        )
+                    }
+                }
+            }.sortedBy { it.dueEpochDay }
+
+            return DashboardMetrics(
+                totalLiquidMinor = liquidTotal,
+                totalReservedFundsMinor = reservedFundsTotal,
+                totalCardDuesMinor = totalCardDues,
+                totalCardCreditSurplusMinor = totalCardSurplus,
+                freeUnallocatedCashMinor = freeCash,
+                useMonthlyBudget = settings.useMonthlySpendCap && settings.monthlySpendCapMinor > 0L,
+                monthlyBudgetMinor = settings.monthlySpendCapMinor,
+                safeToSpendRemainingMinor = safeLeft,
+                safeToSpendTargetMinor = safeTarget,
+                safeToSpendRemainingRatio = ratio,
+                dailyPaceMinor = dailyPace,
+                spentTodayMinor = spentToday,
+                routineSpentThisMonthMinor = routineSpentMonth,
+                totalSpentThisMonthMinor = totalSpentMonth,
+                incomeThisMonthMinor = incomeMonth,
+                investedThisMonthMinor = investedMonth,
+                totalInvestmentsValueMinor = invValTotal,
+                totalInvestmentsPrincipalMinor = invPrinTotal,
+                totalReceivablesMinor = receivables,
+                totalPayablesMinor = payables,
+                totalStandaloneLoanRemainingMinor = standaloneLoansRem,
+                trueNetWorthMinor = trueNetWorth,
+                emergencyFundMinor = emergencyTotal,
+                emergencyTargetMonths = emergencyTargetMonths ?: 6f,
+                rollingMonthlyEssentialMinor = rollingMonthlyEssential,
+                emergencyRunwayMonths = runwayMonths,
+                hourlyWorthMinor = hourlyWorthMinor,
+                savingsRatePercent = savingsRatePct,
+                zeroSpendDaysThisMonth = zeroSpendDays,
+                creditCards = cardSummaries,
+                upcomingItems = upcoming,
+            )
+        }
+
+        internal fun mergeEditedStatementRows(
+            previousRows: List<PreparedStatementRow>,
+            editedRowIndices: Set<Int>,
+            previousStatementAccountId: Long?,
+            newlyPreparedRows: List<PreparedStatementRow>,
+            newStatementAccountId: Long?,
+        ): List<PreparedStatementRow> {
+            if (editedRowIndices.isEmpty() || previousRows.isEmpty()) return newlyPreparedRows
+            val prevByIdx = previousRows.associateBy { it.rowIndex }
+            return newlyPreparedRows.map { fresh ->
+                if (fresh.rowIndex !in editedRowIndices) {
+                    fresh
+                } else {
+                    val prev = prevByIdx[fresh.rowIndex] ?: return@map fresh
+                    val mergedAccountId = if (prev.accountId == null || prev.accountId == previousStatementAccountId) {
+                        fresh.accountId
+                    } else {
+                        prev.accountId
+                    }
+                    fresh.copy(
+                        selected = prev.selected,
+                        suggestedTitle = prev.suggestedTitle,
+                        detectedType = prev.detectedType,
+                        suggestedCategoryId = prev.suggestedCategoryId,
+                        suggestedStreamId = prev.suggestedStreamId,
+                        suggestedInvestmentId = prev.suggestedInvestmentId,
+                        suggestedEmiLoanId = prev.suggestedEmiLoanId,
+                        suggestedPersonId = prev.suggestedPersonId,
+                        suggestedTimelineId = prev.suggestedTimelineId,
+                        splits = prev.splits,
+                        targetAccountId = prev.targetAccountId?.takeIf { it != newStatementAccountId },
+                        accountId = mergedAccountId,
+                    )
+                }
             }
         }
     }

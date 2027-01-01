@@ -49,7 +49,9 @@ object TitleTagParser {
             if (n.isNotEmpty()) add(n)
         }
         for (item in entries) {
-            val inlinePeople = extract(item.entry.title).people
+            val rawTitle = item.entry.title
+            if (!rawTitle.contains("w/", ignoreCase = true)) continue
+            val inlinePeople = extract(rawTitle).people
             for (name in inlinePeople) {
                 val n = name.trim().lowercase(Locale.ROOT)
                 if (n.isNotEmpty()) add(n)

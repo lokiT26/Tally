@@ -148,8 +148,51 @@ object TimelineCalculator {
         accountsById: Map<Long, Account>,
         todayEpochDay: Long = Dates.todayEpochDay(),
     ): TimelineSummary {
-        val active = isTimelineEffectivelyActive(timeline, todayEpochDay)
         val linked = allEntries.filter { it.entry.timelineId == timeline.id }
+        return computeSummaryFromLinkedEntries(
+            timeline = timeline,
+            linked = linked,
+            categoriesById = categoriesById,
+            accountsById = accountsById,
+            todayEpochDay = todayEpochDay,
+        )
+    }
+
+    /**
+     * Batch O(N + T) summary builder: groups entries by `timelineId` once for all timelines.
+     */
+    fun computeSummariesBatch(
+        timelines: List<TimelineEvent>,
+        allEntries: List<EntryWithItems>,
+        categoriesById: Map<Long, Category>,
+        accountsById: Map<Long, Account>,
+        todayEpochDay: Long = Dates.todayEpochDay(),
+    ): List<TimelineSummary> {
+        if (timelines.isEmpty()) return emptyList()
+        val entriesByTimeline = HashMap<Long, MutableList<EntryWithItems>>()
+        for (ew in allEntries) {
+            val tid = ew.entry.timelineId ?: continue
+            entriesByTimeline.getOrPut(tid) { ArrayList() }.add(ew)
+        }
+        return timelines.map { t ->
+            computeSummaryFromLinkedEntries(
+                timeline = t,
+                linked = entriesByTimeline[t.id].orEmpty(),
+                categoriesById = categoriesById,
+                accountsById = accountsById,
+                todayEpochDay = todayEpochDay,
+            )
+        }
+    }
+
+    private fun computeSummaryFromLinkedEntries(
+        timeline: TimelineEvent,
+        linked: List<EntryWithItems>,
+        categoriesById: Map<Long, Category>,
+        accountsById: Map<Long, Account>,
+        todayEpochDay: Long,
+    ): TimelineSummary {
+        val active = isTimelineEffectivelyActive(timeline, todayEpochDay)
 
         var grossExpenseMinor = 0L
         var refundMinor = 0L

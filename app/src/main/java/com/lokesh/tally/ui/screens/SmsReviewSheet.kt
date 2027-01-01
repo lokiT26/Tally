@@ -28,7 +28,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -108,8 +110,30 @@ fun SmsReviewSheet(
         }
     }
     val pastEntriesRaw = remember(existingEntries) { existingEntries.map { it.entry } }
-    val duplicateWarningsById = remember(pendingItems, pastEntriesRaw, spec.code) {
-        TallyRepository.computePendingSmsDuplicateWarnings(pendingItems, pastEntriesRaw, spec.code)
+    val duplicateWarningsById by produceState(
+        initialValue = emptyMap<Long, String>(),
+        pendingItems, pastEntriesRaw, spec.code,
+    ) {
+        value = withContext(Dispatchers.Default) {
+            TallyRepository.computePendingSmsDuplicateWarnings(pendingItems, pastEntriesRaw, spec.code)
+        }
+    }
+    val smsCardMetaById by produceState(
+        initialValue = emptyMap<Long, Pair<String, com.lokesh.tally.util.SmsReviewAssessment>>(),
+        pendingItems, spec,
+    ) {
+        value = withContext(Dispatchers.Default) {
+            pendingItems.associate { item ->
+                val origTitle = IndianSmsEngine.parse(
+                    sender = item.sender,
+                    body = item.rawBody,
+                    smsTimestampMillis = item.smsTimestampMillis,
+                    spec = spec,
+                )?.suggestedTitle?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: item.merchant.trim().ifBlank { item.suggestedTitle }
+                item.id to (origTitle to IndianSmsEngine.assessPendingSms(item))
+            }
+        }
     }
     var pendingMuteSender by remember { mutableStateOf<String?>(null) }
     var pendingCreateAccountReq by remember { mutableStateOf<SmsNewAccountRequest?>(null) }
@@ -195,8 +219,9 @@ fun SmsReviewSheet(
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(pendingItems, key = { "sms_${it.id}" }) { item ->
+                items(pendingItems, key = { "sms_${it.id}" }, contentType = { "pending_sms" }) { item ->
                     val possibleDup = duplicateWarningsById[item.id]
+                    val meta = smsCardMetaById[item.id]
                     PendingSmsReviewCard(
                         item = item,
                         accounts = accounts,
@@ -214,6 +239,8 @@ fun SmsReviewSheet(
                         activeTimeline = activeTimeline,
                         pastEntries = pastEntriesRaw,
                         possibleDuplicateTitle = possibleDup,
+                        precomputedOriginalTitle = meta?.first,
+                        precomputedAssessment = meta?.second,
                         onUpdateDraft = onUpdateDraft,
                         onLiveTitleChange = { draft ->
                             if (draft == null) liveTitleDrafts.remove(item.id)
@@ -221,7 +248,7 @@ fun SmsReviewSheet(
                         },
                         onLinkLast4ToAccount = onLinkLast4ToAccount,
                         onRequestCreateAccount = { asTarget ->
-                            val assessment = IndianSmsEngine.assessPendingSms(item)
+                            val assessment = smsCardMetaById[item.id]?.second ?: IndianSmsEngine.assessPendingSms(item)
                             val isCardDefault = if (asTarget) {
                                 item.detectedType == EntryType.CARD_BILL_PAYMENT
                             } else {
@@ -440,6 +467,8 @@ private fun PendingSmsReviewCard(
     activeTimeline: TimelineEvent? = null,
     pastEntries: List<LedgerEntry>,
     possibleDuplicateTitle: String?,
+    precomputedOriginalTitle: String? = null,
+    precomputedAssessment: com.lokesh.tally.util.SmsReviewAssessment? = null,
     onUpdateDraft: (PendingSmsItem) -> Unit,
     onLiveTitleChange: (String?) -> Unit = {},
     onLinkLast4ToAccount: (accountId: Long, last4: String, asTarget: Boolean) -> Unit,
@@ -466,13 +495,8 @@ private fun PendingSmsReviewCard(
     var draftTitle by remember(item.id) { mutableStateOf(item.suggestedTitle) }
     var hasFocusedOnce by remember(item.id, isEditingTitle) { mutableStateOf(false) }
 
-    val originalParsedTitle = remember(item.id, item.sender, item.rawBody, item.smsTimestampMillis, spec.code) {
-        IndianSmsEngine.parse(
-            sender = item.sender,
-            body = item.rawBody,
-            smsTimestampMillis = item.smsTimestampMillis,
-            spec = spec,
-        )?.suggestedTitle?.trim()?.takeIf { it.isNotEmpty() }
+    val originalParsedTitle = remember(item.id, precomputedOriginalTitle, item.merchant, item.suggestedTitle) {
+        precomputedOriginalTitle
             ?: item.merchant.trim().ifBlank { item.suggestedTitle }
     }
 
@@ -493,6 +517,7 @@ private fun PendingSmsReviewCard(
     }
 
     val assessment = remember(
+        precomputedAssessment,
         item.sender,
         item.rawBody,
         item.detectedType,
@@ -503,7 +528,7 @@ private fun PendingSmsReviewCard(
         item.reportedAvlBalanceMinor,
         item.reportedAvlLimitMinor,
     ) {
-        IndianSmsEngine.assessPendingSms(item)
+        precomputedAssessment ?: IndianSmsEngine.assessPendingSms(item)
     }
 
     val matchedAcc = item.matchedAccountId?.let { accountsById[it] }

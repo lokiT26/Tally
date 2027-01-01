@@ -596,4 +596,5 @@ data class DatabaseHealthReport(
     val dbSizeBytes: Long,
     val schemaVersion: Int = 1,
     val checkedAtMillis: Long = System.currentTimeMillis(),
+    val isIntegrityChecked: Boolean = true,
 )

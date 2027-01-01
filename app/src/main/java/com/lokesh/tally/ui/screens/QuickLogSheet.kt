@@ -84,9 +84,9 @@ private enum class ActivePicker {
     QUICK_REPEAT,
 }
 
-private enum class TopTab { EXPENSE, INCOME, TRANSFER, INVEST }
+internal enum class TopTab { EXPENSE, INCOME, TRANSFER, INVEST }
 
-private class ExpenseTabDraft(
+internal class ExpenseTabDraft(
     initTitle: String,
     initCategoryId: Long?,
     initIsLoanEmi: Boolean = false,
@@ -142,7 +142,7 @@ private class ExpenseTabDraft(
     }
 }
 
-private class IncomeTabDraft(
+internal class IncomeTabDraft(
     initTitle: String,
     initIsRefund: Boolean,
     initStreamId: Long?,
@@ -179,7 +179,7 @@ private class IncomeTabDraft(
     }
 }
 
-private class TransferTabDraft(
+internal class TransferTabDraft(
     initSubType: String,
     initTitle: String,
     initFromAccId: Long?,
@@ -212,7 +212,7 @@ private class TransferTabDraft(
     }
 }
 
-private class InvestTabDraft(
+internal class InvestTabDraft(
     initSubType: String,
     initTitle: String,
     initInvestmentId: Long?,
@@ -237,6 +237,24 @@ private class InvestTabDraft(
         starred = false
         attachmentPath = null
     }
+}
+
+internal class QuickLogSessionState(
+    val sessionKey: String,
+    initActiveTopTab: TopTab,
+    initExprField: TextFieldValue,
+    initEpochDay: Long,
+    val expenseDraft: ExpenseTabDraft,
+    val incomeDraft: IncomeTabDraft,
+    val transferDraft: TransferTabDraft,
+    val investDraft: InvestTabDraft,
+    initTempCameraPath: String? = null,
+) {
+    val activeTopTabState = mutableStateOf(initActiveTopTab)
+    val exprFieldState = mutableStateOf(initExprField)
+    val epochDayState = mutableLongStateOf(initEpochDay)
+    var tempCameraPath by mutableStateOf(initTempCameraPath)
+    val sessionCreatedReceipts: MutableSet<String> = mutableSetOf()
 }
 
 private fun topTabForType(type: String): TopTab = when (type) {
@@ -266,7 +284,7 @@ private fun Modifier.lockContentScrollFromSheetDismiss(): Modifier =
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
 @Composable
-fun QuickLogSheet(
+internal fun QuickLogSheet(
     initialEntry: EntryWithItems? = null,
     prefillType: String? = null,
     prefillDate: Long? = null,
@@ -300,6 +318,8 @@ fun QuickLogSheet(
     onDelete: (() -> Unit)? = null,
     onPreviewReceipt: (String) -> Unit,
     onDismiss: () -> Unit,
+    retainedState: QuickLogSessionState? = null,
+    onRetainState: (QuickLogSessionState) -> Unit = {},
 ) {
     val t = tally
     val spec = LocalCurrencySpec.current
@@ -326,26 +346,7 @@ fun QuickLogSheet(
         }
     }
 
-    var activeTopTab by remember { mutableStateOf(topTabForType(startFlowType)) }
-
-    // Shared across tabs: Amount + Date
-    val initialAmountStr = remember {
-        val minor = existing?.amountMinor
-        if (minor != null && minor > 0L) {
-            val scale = spec.scaleFactor.toDouble()
-            val d = minor.toDouble() / scale
-            if (minor % spec.scaleFactor == 0L) (minor / spec.scaleFactor).toString()
-            else String.format(Locale.US, "%.${spec.minorDigits}f", d)
-        } else ""
-    }
-    var exprField by remember {
-        mutableStateOf(TextFieldValue(text = initialAmountStr, selection = TextRange(initialAmountStr.length)))
-    }
     val todayEpoch = remember { Dates.todayEpochDay() }
-    var epochDay by remember {
-        mutableLongStateOf(existing?.epochDay ?: prefillDate ?: todayEpoch)
-    }
-
     val validAccIds = remember(accounts) { accounts.map { it.id }.toSet() }
     val validLiquidIds = remember(liquidAccounts) { liquidAccounts.map { it.id }.toSet() }
 
@@ -361,120 +362,146 @@ fun QuickLogSheet(
             ?: accounts.firstOrNull()?.id
     }
 
-    // Per-tab independent drafts (preserved intact when switching tabs!)
-    val expenseDraft = remember {
-        val isLoan = existing?.type == EntryType.LOAN_EMI_PAYMENT || startFlowType == EntryType.LOAN_EMI_PAYMENT
-        val isExp = existing?.type == EntryType.EXPENSE || isLoan || (existing == null && activeTopTab == TopTab.EXPENSE)
-        val initItems = if (existing?.type == EntryType.EXPENSE) {
-            initialEntry.items.sortedBy { it.sortOrder }.map { li ->
-                val s = if (li.amountMinor > 0L) formatMinorPlain(li.amountMinor, spec) else ""
-                li.title to s
-            }
-        } else emptyList()
-
-        val existingSplits = if (existing?.type == EntryType.EXPENSE) {
-            if (initialEntry.splits.isNotEmpty()) {
-                initialEntry.splits
-            } else if (existing.personId != null && existing.splitRecoverableMinor > 0L) {
-                listOf(EntrySplit(personId = existing.personId, amountMinor = existing.splitRecoverableMinor))
-            } else emptyList()
-        } else emptyList()
-
-        val splitIds = existingSplits.map { it.personId }.toSet()
-        val splitCustomMap = existingSplits.associate { it.personId to formatMinorPlain(it.amountMinor, spec) }
-
-        val autoExpTimelineId = existing?.takeIf { isExp && !isLoan }?.timelineId
-            ?: if (existing == null && !isLoan && activeTimeline != null && TimelineCalculator.isEpochDayInActiveWindow(activeTimeline, epochDay)) {
-                activeTimeline.id
-            } else null
-        ExpenseTabDraft(
-            initTitle = if (isExp) existing?.title.orEmpty() else "",
-            initCategoryId = existing?.takeIf { isExp && !isLoan }?.categoryId ?: categories.firstOrNull()?.id,
-            initIsLoanEmi = isLoan,
-            initEmiLoanId = existing?.takeIf { isLoan }?.emiLoanId ?: selectableLoans.firstOrNull()?.id,
-            initAccountId = existing?.takeIf { isExp }?.accountId ?: preferredExpenseAccId,
-            initGoalFundId = existing?.takeIf { isExp }?.virtualFundId,
-            initTimelineId = autoExpTimelineId,
-            initWorthIt = existing?.takeIf { isExp }?.worthItTag ?: WorthItTag.NEUTRAL,
-            initStarred = existing?.takeIf { isExp }?.pinned ?: false,
-            initAttachment = existing?.takeIf { isExp }?.attachmentPath,
-            initNote = existing?.takeIf { isExp }?.note.orEmpty(),
-            initItems = initItems,
-            initSplitPersonIds = splitIds,
-            initCustomSplitInputs = splitCustomMap,
-            initEqualSplit = existingSplits.isEmpty(),
-        )
-    }
-
     val accountsById = remember(accounts) { accounts.associateBy { it.id } }
     val pastRawEntries = remember(pastEntries) { pastEntries.map { it.entry } }
+    val sessionKey = remember(existing?.id, prefillType, prefillDate) {
+        "${existing?.id ?: "new"}_${prefillType.orEmpty()}_${prefillDate ?: -1L}"
+    }
 
-    val incomeDraft = remember {
-        val isInc = existing?.type == EntryType.INCOME || (existing == null && activeTopTab == TopTab.INCOME)
-        val initIsRefund = existing != null && isInc &&
-            IndianSmsEngine.isNonIncomeRefundOrCardCredit(existing, accountsById)
-        val initRefundCatId = existing?.takeIf { initIsRefund }?.categoryId
-            ?: (if (initIsRefund) {
-                IndianSmsEngine.suggestRefundCategoryId(
-                    merchant = "",
-                    title = existing?.title.orEmpty(),
-                    rawBody = existing?.rawSms.orEmpty(),
-                    categories = categories,
-                    pastEntries = pastRawEntries,
-                )
-            } else null)
-            ?: categories.firstOrNull()?.id
-        val initStreamId = if (initIsRefund) {
-            null
-        } else {
-            existing?.takeIf { isInc }?.incomeStreamId ?: streams.firstOrNull()?.id
+    val sessionState = remember(sessionKey) {
+        retainedState?.takeIf { it.sessionKey == sessionKey } ?: run {
+            val initTab = topTabForType(startFlowType)
+            val initMinor = existing?.amountMinor
+            val initialAmountStr = if (initMinor != null && initMinor > 0L) {
+                val scale = spec.scaleFactor.toDouble()
+                val d = initMinor.toDouble() / scale
+                if (initMinor % spec.scaleFactor == 0L) (initMinor / spec.scaleFactor).toString()
+                else String.format(Locale.US, "%.${spec.minorDigits}f", d)
+            } else ""
+            val initEpoch = existing?.epochDay ?: prefillDate ?: todayEpoch
+
+            val isLoan = existing?.type == EntryType.LOAN_EMI_PAYMENT || startFlowType == EntryType.LOAN_EMI_PAYMENT
+            val isExp = existing?.type == EntryType.EXPENSE || isLoan || (existing == null && initTab == TopTab.EXPENSE)
+            val initItems = if (existing?.type == EntryType.EXPENSE) {
+                initialEntry.items.sortedBy { it.sortOrder }.map { li ->
+                    val s = if (li.amountMinor > 0L) formatMinorPlain(li.amountMinor, spec) else ""
+                    li.title to s
+                }
+            } else emptyList()
+            val existingSplits = if (existing?.type == EntryType.EXPENSE) {
+                if (initialEntry.splits.isNotEmpty()) {
+                    initialEntry.splits
+                } else if (existing.personId != null && existing.splitRecoverableMinor > 0L) {
+                    listOf(EntrySplit(personId = existing.personId, amountMinor = existing.splitRecoverableMinor))
+                } else emptyList()
+            } else emptyList()
+            val splitIds = existingSplits.map { it.personId }.toSet()
+            val splitCustomMap = existingSplits.associate { it.personId to formatMinorPlain(it.amountMinor, spec) }
+            val autoExpTimelineId = existing?.takeIf { isExp && !isLoan }?.timelineId
+                ?: if (existing == null && !isLoan && activeTimeline != null && TimelineCalculator.isEpochDayInActiveWindow(activeTimeline, initEpoch)) {
+                    activeTimeline.id
+                } else null
+            val expDraft = ExpenseTabDraft(
+                initTitle = if (isExp) existing?.title.orEmpty() else "",
+                initCategoryId = existing?.takeIf { isExp && !isLoan }?.categoryId ?: categories.firstOrNull()?.id,
+                initIsLoanEmi = isLoan,
+                initEmiLoanId = existing?.takeIf { isLoan }?.emiLoanId ?: selectableLoans.firstOrNull()?.id,
+                initAccountId = existing?.takeIf { isExp }?.accountId ?: preferredExpenseAccId,
+                initGoalFundId = existing?.takeIf { isExp }?.virtualFundId,
+                initTimelineId = autoExpTimelineId,
+                initWorthIt = existing?.takeIf { isExp }?.worthItTag ?: WorthItTag.NEUTRAL,
+                initStarred = existing?.takeIf { isExp }?.pinned ?: false,
+                initAttachment = existing?.takeIf { isExp }?.attachmentPath,
+                initNote = existing?.takeIf { isExp }?.note.orEmpty(),
+                initItems = initItems,
+                initSplitPersonIds = splitIds,
+                initCustomSplitInputs = splitCustomMap,
+                initEqualSplit = existingSplits.isEmpty(),
+            )
+
+            val isInc = existing?.type == EntryType.INCOME || (existing == null && initTab == TopTab.INCOME)
+            val initIsRefund = existing != null && isInc &&
+                IndianSmsEngine.isNonIncomeRefundOrCardCredit(existing, accountsById)
+            val initRefundCatId = existing?.takeIf { initIsRefund }?.categoryId
+                ?: (if (initIsRefund) {
+                    IndianSmsEngine.suggestRefundCategoryId(
+                        merchant = "",
+                        title = existing?.title.orEmpty(),
+                        rawBody = existing?.rawSms.orEmpty(),
+                        categories = categories,
+                        pastEntries = pastRawEntries,
+                    )
+                } else null)
+                ?: categories.firstOrNull()?.id
+            val initStreamId = if (initIsRefund) {
+                null
+            } else {
+                existing?.takeIf { isInc }?.incomeStreamId ?: streams.firstOrNull()?.id
+            }
+            val incDraft = IncomeTabDraft(
+                initTitle = if (isInc) existing?.title.orEmpty() else "",
+                initIsRefund = initIsRefund,
+                initStreamId = initStreamId,
+                initRefundCategoryId = initRefundCatId,
+                initUserPickedRefundCat = existing != null && initIsRefund && existing.categoryId != null,
+                initRefundTimelineId = existing?.takeIf { initIsRefund }?.timelineId,
+                initAccountId = existing?.takeIf { isInc }?.accountId ?: preferredIncomeAccId,
+                initStarred = existing?.takeIf { isInc }?.pinned ?: false,
+                initAttachment = existing?.takeIf { isInc }?.attachmentPath,
+                initNote = existing?.takeIf { isInc }?.note.orEmpty(),
+            )
+
+            val isTr = initTab == TopTab.TRANSFER
+            val trSub = if (isTr) startFlowType else EntryType.ACCOUNT_TRANSFER
+            val fromId = existing?.takeIf { isTr }?.accountId ?: liquidAccounts.firstOrNull()?.id ?: accounts.firstOrNull()?.id
+            val toId = existing?.takeIf { isTr }?.targetAccountId
+                ?: (if (trSub == EntryType.CARD_BILL_PAYMENT) cardAccounts.firstOrNull()?.id else accounts.firstOrNull { it.id != fromId }?.id)
+            val trDraft = TransferTabDraft(
+                initSubType = trSub,
+                initTitle = if (isTr) existing?.title.orEmpty() else "",
+                initFromAccId = fromId,
+                initToAccId = toId,
+                initFundId = existing?.takeIf { isTr }?.virtualFundId ?: funds.firstOrNull()?.id,
+                initPersonId = existing?.takeIf { isTr }?.personId ?: people.firstOrNull()?.id,
+                initStarred = existing?.takeIf { isTr }?.pinned ?: false,
+                initAttachment = existing?.takeIf { isTr }?.attachmentPath,
+                initNote = existing?.takeIf { isTr }?.note.orEmpty(),
+            )
+
+            val isInv = initTab == TopTab.INVEST
+            val invSub = if (isInv) startFlowType else EntryType.INVEST_BUY
+            val invDraft = InvestTabDraft(
+                initSubType = invSub,
+                initTitle = if (isInv) existing?.title.orEmpty() else "",
+                initInvestmentId = existing?.takeIf { isInv }?.investmentId ?: investments.firstOrNull()?.id,
+                initAccountId = existing?.takeIf { isInv }?.accountId ?: liquidAccounts.firstOrNull()?.id ?: accounts.firstOrNull()?.id,
+                initStarred = existing?.takeIf { isInv }?.pinned ?: false,
+                initAttachment = existing?.takeIf { isInv }?.attachmentPath,
+                initNote = existing?.takeIf { isInv }?.note.orEmpty(),
+            )
+
+            QuickLogSessionState(
+                sessionKey = sessionKey,
+                initActiveTopTab = initTab,
+                initExprField = TextFieldValue(text = initialAmountStr, selection = TextRange(initialAmountStr.length)),
+                initEpochDay = initEpoch,
+                expenseDraft = expDraft,
+                incomeDraft = incDraft,
+                transferDraft = trDraft,
+                investDraft = invDraft,
+            )
         }
-        IncomeTabDraft(
-            initTitle = if (isInc) existing?.title.orEmpty() else "",
-            initIsRefund = initIsRefund,
-            initStreamId = initStreamId,
-            initRefundCategoryId = initRefundCatId,
-            initUserPickedRefundCat = existing != null && initIsRefund && existing.categoryId != null,
-            initRefundTimelineId = existing?.takeIf { initIsRefund }?.timelineId,
-            initAccountId = existing?.takeIf { isInc }?.accountId ?: preferredIncomeAccId,
-            initStarred = existing?.takeIf { isInc }?.pinned ?: false,
-            initAttachment = existing?.takeIf { isInc }?.attachmentPath,
-            initNote = existing?.takeIf { isInc }?.note.orEmpty(),
-        )
     }
+    SideEffect { onRetainState(sessionState) }
 
-    val transferDraft = remember {
-        val isTr = topTabForType(startFlowType) == TopTab.TRANSFER
-        val sub = if (isTr) startFlowType else EntryType.ACCOUNT_TRANSFER
-        val fromId = existing?.takeIf { isTr }?.accountId ?: liquidAccounts.firstOrNull()?.id ?: accounts.firstOrNull()?.id
-        val toId = existing?.takeIf { isTr }?.targetAccountId
-            ?: (if (sub == EntryType.CARD_BILL_PAYMENT) cardAccounts.firstOrNull()?.id else accounts.firstOrNull { it.id != fromId }?.id)
-        TransferTabDraft(
-            initSubType = sub,
-            initTitle = if (isTr) existing?.title.orEmpty() else "",
-            initFromAccId = fromId,
-            initToAccId = toId,
-            initFundId = existing?.takeIf { isTr }?.virtualFundId ?: funds.firstOrNull()?.id,
-            initPersonId = existing?.takeIf { isTr }?.personId ?: people.firstOrNull()?.id,
-            initStarred = existing?.takeIf { isTr }?.pinned ?: false,
-            initAttachment = existing?.takeIf { isTr }?.attachmentPath,
-            initNote = existing?.takeIf { isTr }?.note.orEmpty(),
-        )
-    }
+    var activeTopTab by sessionState.activeTopTabState
+    var exprField by sessionState.exprFieldState
+    var epochDay by sessionState.epochDayState
 
-    val investDraft = remember {
-        val isInv = topTabForType(startFlowType) == TopTab.INVEST
-        val sub = if (isInv) startFlowType else EntryType.INVEST_BUY
-        InvestTabDraft(
-            initSubType = sub,
-            initTitle = if (isInv) existing?.title.orEmpty() else "",
-            initInvestmentId = existing?.takeIf { isInv }?.investmentId ?: investments.firstOrNull()?.id,
-            initAccountId = existing?.takeIf { isInv }?.accountId ?: liquidAccounts.firstOrNull()?.id ?: accounts.firstOrNull()?.id,
-            initStarred = existing?.takeIf { isInv }?.pinned ?: false,
-            initAttachment = existing?.takeIf { isInv }?.attachmentPath,
-            initNote = existing?.takeIf { isInv }?.note.orEmpty(),
-        )
-    }
+    val expenseDraft = sessionState.expenseDraft
+    val incomeDraft = sessionState.incomeDraft
+    val transferDraft = sessionState.transferDraft
+    val investDraft = sessionState.investDraft
 
     val referenceId = remember { existing?.referenceId.orEmpty() }
     val rawSms = remember { existing?.rawSms.orEmpty() }
@@ -522,13 +549,16 @@ fun QuickLogSheet(
         }
     }
 
-    var tempCameraFile by remember { mutableStateOf<File?>(null) }
+    var savedCameraPath by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableStateOf(sessionState.tempCameraPath)
+    }
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             val targetTab = activeTopTab
             scope.launch {
                 val saved = ReceiptStorage.importAndCompressWebP(context, uri)
                 if (saved != null) {
+                    sessionState.sessionCreatedReceipts.add(saved)
                     when (targetTab) {
                         TopTab.EXPENSE -> expenseDraft.attachmentPath = saved
                         TopTab.INCOME -> incomeDraft.attachmentPath = saved
@@ -540,13 +570,17 @@ fun QuickLogSheet(
         }
     }
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        val f = tempCameraFile
+        val path = savedCameraPath ?: sessionState.tempCameraPath
+        savedCameraPath = null
+        sessionState.tempCameraPath = null
+        val f = path?.let(::File)
         if (ok && f != null && f.exists()) {
             val targetTab = activeTopTab
             scope.launch {
                 val saved = ReceiptStorage.importAndCompressWebP(context, android.net.Uri.fromFile(f))
-                f.delete()
+                runCatching { f.delete() }
                 if (saved != null) {
+                    sessionState.sessionCreatedReceipts.add(saved)
                     when (targetTab) {
                         TopTab.EXPENSE -> expenseDraft.attachmentPath = saved
                         TopTab.INCOME -> incomeDraft.attachmentPath = saved
@@ -555,7 +589,30 @@ fun QuickLogSheet(
                     }
                 }
             }
+        } else {
+            runCatching { f?.delete() }
         }
+    }
+
+    fun dismissWithTempCleanup() {
+        val originalPath = existing?.attachmentPath
+        val orphanNewFiles = sessionState.sessionCreatedReceipts
+            .filter { it != originalPath }
+            .toList()
+        sessionState.sessionCreatedReceipts.clear()
+        val pendingTemp = savedCameraPath ?: sessionState.tempCameraPath
+        savedCameraPath = null
+        sessionState.tempCameraPath = null
+        if (orphanNewFiles.isNotEmpty() || pendingTemp != null) {
+            val appCtx = context.applicationContext
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                pendingTemp?.let { runCatching { File(it).delete() } }
+                orphanNewFiles.forEach { path ->
+                    ReceiptStorage.deleteIfUnused(appCtx, path)
+                }
+            }
+        }
+        onDismiss()
     }
 
     val activeTitle = when (activeTopTab) {
@@ -639,9 +696,11 @@ fun QuickLogSheet(
 
     // ---------- Validation Rules ----------
     // 1) Expense Receipt Items sum <= Main Amount
-    val itemsTotalMinor = remember(expenseDraft.showItems, expenseDraft.lineItems.toList(), spec) {
-        if (!expenseDraft.showItems) 0L
-        else expenseDraft.lineItems.sumOf { MoneyFormat.parseInputToMinor(it.second, spec) ?: 0L }
+    val itemsTotalMinor by remember(expenseDraft, spec) {
+        derivedStateOf {
+            if (!expenseDraft.showItems) 0L
+            else expenseDraft.lineItems.sumOf { MoneyFormat.parseInputToMinor(it.second, spec) ?: 0L }
+        }
     }
     val itemsExceedMain = activeTopTab == TopTab.EXPENSE &&
         !expenseDraft.isLoanEmi &&
@@ -1060,6 +1119,7 @@ fun QuickLogSheet(
         }
 
         if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        entry.attachmentPath?.let { sessionState.sessionCreatedReceipts.remove(it) }
         onSave(entry, builtItems, singleNewIouPerson, multiSplits, keepOpen, false)
 
         if (keepOpen && existing == null) {
@@ -1081,7 +1141,7 @@ fun QuickLogSheet(
     }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::dismissWithTempCleanup,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = t.card,
         shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
@@ -1989,7 +2049,8 @@ fun QuickLogSheet(
                             onTakeCamera = {
                                 showPhotoMenu = false
                                 val (file, uri) = ReceiptStorage.createTempCameraUri(context)
-                                tempCameraFile = file
+                                savedCameraPath = file.absolutePath
+                                sessionState.tempCameraPath = file.absolutePath
                                 cameraLauncher.launch(uri)
                             },
                             onPreview = { showPhotoMenu = false; currentAttachment?.let(onPreviewReceipt) },
@@ -2122,7 +2183,8 @@ fun QuickLogSheet(
                             onTakeCamera = {
                                 showPhotoMenu = false
                                 val (file, uri) = ReceiptStorage.createTempCameraUri(context)
-                                tempCameraFile = file
+                                savedCameraPath = file.absolutePath
+                                sessionState.tempCameraPath = file.absolutePath
                                 cameraLauncher.launch(uri)
                             },
                             onPreview = { showPhotoMenu = false; currentAttachment?.let(onPreviewReceipt) },

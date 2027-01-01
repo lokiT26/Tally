@@ -50,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -63,8 +64,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -134,7 +137,19 @@ fun SettingsScreen(
     val homeCardListState = rememberLazyListState()
     val aiPromptsListState = rememberLazyListState()
 
-    var nameInput by remember(settings.userName) { mutableStateOf(settings.userName) }
+    var nameInput by remember { mutableStateOf(settings.userName) }
+    var nameFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(settings.userName, nameFocused) {
+        if (!nameFocused && nameInput != settings.userName) {
+            nameInput = settings.userName
+        }
+    }
+    LaunchedEffect(nameInput) {
+        if (nameFocused) {
+            kotlinx.coroutines.delay(400L)
+            vm.setUserName(nameInput.trim())
+        }
+    }
     var showCurrencyDialog by remember { mutableStateOf(false) }
     var showSpendCapDialog by remember { mutableStateOf(false) }
     var showPrivacyDialog by remember { mutableStateOf(false) }
@@ -147,8 +162,6 @@ fun SettingsScreen(
     var showStreamsManager by remember { mutableStateOf(false) }
     var editingStream by remember { mutableStateOf<IncomeStream?>(null) }
     var showStreamDialog by remember { mutableStateOf(false) }
-
-    val metrics by vm.metrics.collectAsStateWithLifecycle()
 
     var showRecurringManager by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<RecurringRule?>(null) }
@@ -209,10 +222,6 @@ fun SettingsScreen(
     var dbReport by remember { mutableStateOf<DatabaseHealthReport?>(null) }
     val backupBusyMessage by vm.backupBusyMessage.collectAsStateWithLifecycle()
 
-    LaunchedEffect(Unit) {
-        dbReport = vm.repo.auditAndReconcileDatabase()
-    }
-
     // SAF Backup & Export Launchers (owned by TallyViewModel so closing Settings or rotation never cancels I/O)
     val exportZipLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")
@@ -270,8 +279,9 @@ fun SettingsScreen(
             var maskNames by rememberSaveable { mutableStateOf(false) }
             var expandedCardId by rememberSaveable { mutableStateOf<String?>(null) }
             var suite by remember { mutableStateOf<AiPromptSuite?>(null) }
+            val ledgerEntries by vm.entriesWithItems.collectAsStateWithLifecycle()
 
-            LaunchedEffect(selectedWindow, maskNames, settings) {
+            LaunchedEffect(selectedWindow, maskNames, settings, ledgerEntries.size, ledgerEntries.firstOrNull()?.entry?.id) {
                 suite = vm.repo.buildAiAdvisorPromptSuite(selectedWindow, maskNames)
             }
 
@@ -509,16 +519,25 @@ fun SettingsScreen(
                 }
             }
         } else if (currentSubScreen == SettingsSubScreen.HOME_CARD) {
-            var workHoursStr by remember(settings.hourlyWorthWorkHoursPerMonth) {
-                mutableStateOf(settings.hourlyWorthWorkHoursPerMonth.toString())
+            val metrics by vm.metrics.collectAsStateWithLifecycle()
+            var workHoursStr by remember { mutableStateOf(settings.hourlyWorthWorkHoursPerMonth.toString()) }
+            var workHoursFocused by remember { mutableStateOf(false) }
+            LaunchedEffect(settings.hourlyWorthWorkHoursPerMonth, workHoursFocused) {
+                if (!workHoursFocused) {
+                    val target = settings.hourlyWorthWorkHoursPerMonth.toString()
+                    if (workHoursStr != target) workHoursStr = target
+                }
             }
             var customHourlyStr by remember(spec.code) {
                 mutableStateOf(MoneyFormat.formatPlainInput(settings.hourlyWorthCustomMinor, spec))
             }
-            LaunchedEffect(settings.hourlyWorthCustomMinor, spec.code) {
-                val parsed = MoneyFormat.parseInputToMinor(customHourlyStr, spec)
-                if (parsed != settings.hourlyWorthCustomMinor && customHourlyStr.isNotEmpty()) {
-                    customHourlyStr = MoneyFormat.formatPlainInput(settings.hourlyWorthCustomMinor, spec)
+            var customHourlyFocused by remember { mutableStateOf(false) }
+            LaunchedEffect(settings.hourlyWorthCustomMinor, spec.code, customHourlyFocused) {
+                if (!customHourlyFocused) {
+                    val parsed = MoneyFormat.parseInputToMinor(customHourlyStr, spec)
+                    if (parsed != settings.hourlyWorthCustomMinor && customHourlyStr.isNotEmpty()) {
+                        customHourlyStr = MoneyFormat.formatPlainInput(settings.hourlyWorthCustomMinor, spec)
+                    }
                 }
             }
 
@@ -534,19 +553,34 @@ fun SettingsScreen(
                 showSavingsRate: Boolean = settings.pulseShowSavingsRate,
                 showZeroSpendDays: Boolean = settings.pulseShowZeroSpendDays,
             ) {
-                scope.launch {
-                    vm.repo.settings.setPulseCardPreferences(
-                        hourlyAuto = hourlyAuto,
-                        workHoursPerMonth = workHoursPerMonth,
-                        customHourlyMinor = customHourlyMinor,
-                        showTodaySpend = showTodaySpend,
-                        showBudgetBar = showBudgetBar,
-                        showHourlyWorth = showHourlyWorth,
-                        showTodayHours = showTodayHours,
-                        showUnallocated = showUnallocated,
-                        showSavingsRate = showSavingsRate,
-                        showZeroSpendDays = showZeroSpendDays,
-                    )
+                vm.setPulseCardPreferences(
+                    hourlyAuto = hourlyAuto,
+                    workHoursPerMonth = workHoursPerMonth,
+                    customHourlyMinor = customHourlyMinor,
+                    showTodaySpend = showTodaySpend,
+                    showBudgetBar = showBudgetBar,
+                    showHourlyWorth = showHourlyWorth,
+                    showTodayHours = showTodayHours,
+                    showUnallocated = showUnallocated,
+                    showSavingsRate = showSavingsRate,
+                    showZeroSpendDays = showZeroSpendDays,
+                )
+            }
+
+            LaunchedEffect(workHoursStr, workHoursFocused, settings.hourlyWorthAuto) {
+                if (workHoursFocused && settings.hourlyWorthAuto) {
+                    kotlinx.coroutines.delay(400L)
+                    workHoursStr.toIntOrNull()?.takeIf { it in 1..744 }?.let { hrs ->
+                        savePulsePrefs(hourlyAuto = true, workHoursPerMonth = hrs)
+                    }
+                }
+            }
+            LaunchedEffect(customHourlyStr, customHourlyFocused, settings.hourlyWorthAuto, spec) {
+                if (customHourlyFocused && !settings.hourlyWorthAuto) {
+                    kotlinx.coroutines.delay(400L)
+                    MoneyFormat.parseInputToMinor(customHourlyStr, spec)?.takeIf { it >= 0L }?.let { parsed ->
+                        savePulsePrefs(hourlyAuto = false, customHourlyMinor = parsed)
+                    }
                 }
             }
 
@@ -711,18 +745,29 @@ fun SettingsScreen(
                                 OutlinedTextField(
                                     value = workHoursStr,
                                     onValueChange = { raw ->
-                                        val digits = raw.filter { ch -> ch.isDigit() }.take(3)
-                                        workHoursStr = digits
-                                        digits.toIntOrNull()?.takeIf { it in 1..744 }?.let { hrs ->
-                                            savePulsePrefs(hourlyAuto = true, workHoursPerMonth = hrs)
-                                        }
+                                        workHoursStr = raw.filter { ch -> ch.isDigit() }.take(3)
                                     },
                                     label = { Text("Work hours per month") },
                                     placeholder = { Text("160") },
                                     singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(onDone = {
+                                        workHoursStr.toIntOrNull()?.takeIf { it in 1..744 }?.let { hrs ->
+                                            savePulsePrefs(hourlyAuto = true, workHoursPerMonth = hrs)
+                                        }
+                                    }),
                                     shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onFocusChanged { fs ->
+                                            val lost = workHoursFocused && !fs.isFocused
+                                            workHoursFocused = fs.isFocused
+                                            if (lost) {
+                                                workHoursStr.toIntOrNull()?.takeIf { it in 1..744 }?.let { hrs ->
+                                                    savePulsePrefs(hourlyAuto = true, workHoursPerMonth = hrs)
+                                                }
+                                            }
+                                        }
                                 )
                                 Text(
                                     "Monthly income ÷ work hours (e.g. 8 hrs × 20 days = 160)",
@@ -733,19 +778,29 @@ fun SettingsScreen(
                                 OutlinedTextField(
                                     value = customHourlyStr,
                                     onValueChange = { raw ->
-                                        val cleaned = raw.filter { ch -> ch.isDigit() || ch == '.' }
-                                        customHourlyStr = cleaned
-                                        val parsed = MoneyFormat.parseInputToMinor(cleaned, spec)
-                                        if (parsed != null && parsed >= 0L) {
-                                            savePulsePrefs(hourlyAuto = false, customHourlyMinor = parsed)
-                                        }
+                                        customHourlyStr = raw.filter { ch -> ch.isDigit() || ch == '.' }
                                     },
                                     label = { Text("Value of 1 work hour (${spec.symbol.trim()})") },
                                     placeholder = { Text("500") },
                                     singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(onDone = {
+                                        MoneyFormat.parseInputToMinor(customHourlyStr, spec)?.takeIf { it >= 0L }?.let { parsed ->
+                                            savePulsePrefs(hourlyAuto = false, customHourlyMinor = parsed)
+                                        }
+                                    }),
                                     shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onFocusChanged { fs ->
+                                            val lost = customHourlyFocused && !fs.isFocused
+                                            customHourlyFocused = fs.isFocused
+                                            if (lost) {
+                                                MoneyFormat.parseInputToMinor(customHourlyStr, spec)?.takeIf { it >= 0L }?.let { parsed ->
+                                                    savePulsePrefs(hourlyAuto = false, customHourlyMinor = parsed)
+                                                }
+                                            }
+                                        }
                                 )
                                 Text(
                                     "Fixed hourly rate used to measure spending in work hours",
@@ -759,6 +814,11 @@ fun SettingsScreen(
                 }
             }
         } else if (currentSubScreen == SettingsSubScreen.OPTIONAL) {
+            LaunchedEffect(Unit) {
+                if (dbReport == null) {
+                    dbReport = vm.repo.getDatabaseSummaryReadOnly()
+                }
+            }
             LazyColumn(
                 state = optionalSettingsListState,
                 modifier = Modifier
@@ -1061,6 +1121,7 @@ fun SettingsScreen(
                     val rep = dbReport
                     val dbTrailing = when {
                         rep == null -> "Verify"
+                        !rep.isIntegrityChecked -> "${rep.entryCount} entries · Verify"
                         rep.verifiedOk -> "${rep.entryCount} entries · Verified ✓"
                         else -> "Reconcile"
                     }
@@ -1158,13 +1219,20 @@ fun SettingsScreen(
                                 onValueChange = {
                                     if (it.length <= 30) {
                                         nameInput = it
-                                        scope.launch { vm.repo.settings.setUserName(nameInput) }
                                     }
                                 },
                                 singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(onDone = { vm.setUserName(nameInput.trim()) }),
                                 textStyle = MaterialTheme.typography.titleMedium.copy(color = t.text),
                                 cursorBrush = SolidColor(t.accentStrong),
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { fs ->
+                                        val lost = nameFocused && !fs.isFocused
+                                        nameFocused = fs.isFocused
+                                        if (lost) vm.setUserName(nameInput.trim())
+                                    },
                                 decorationBox = { inner ->
                                     if (nameInput.isEmpty()) {
                                         Text(
@@ -1758,7 +1826,11 @@ fun SettingsScreen(
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
-                                if (rep?.verifiedOk == true) "100% Verified & Reconciled ✓" else "Reconciling Ledger...",
+                                when {
+                                    rep == null || !rep.isIntegrityChecked -> "Tap Re-Verify to check integrity"
+                                    rep.verifiedOk -> "100% Verified & Reconciled ✓"
+                                    else -> "Integrity issue detected"
+                                },
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                 color = t.text
                             )
@@ -2084,11 +2156,17 @@ fun SettingsScreen(
             shape = RoundedCornerShape(28.dp),
             title = { Text("Muted SMS Senders") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (settings.smsMutedSenders.isEmpty()) {
-                        Text("No muted senders.", style = MaterialTheme.typography.bodyMedium, color = t.textMuted)
-                    } else {
-                        settings.smsMutedSenders.sorted().forEach { core ->
+                val sortedSenders = remember(settings.smsMutedSenders) { settings.smsMutedSenders.sorted() }
+                if (sortedSenders.isEmpty()) {
+                    Text("No muted senders.", style = MaterialTheme.typography.bodyMedium, color = t.textMuted)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(sortedSenders, key = { it }, contentType = { "muted_sender" }) { core ->
                             Row(
                                 Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,

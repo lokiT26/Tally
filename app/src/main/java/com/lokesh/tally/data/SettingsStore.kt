@@ -6,6 +6,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.lokesh.tally.util.CurrencySpec
 import com.lokesh.tally.util.GroupingStyle
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.security.MessageDigest
@@ -32,6 +33,7 @@ data class AppSettings(
     /** 0 = off, 1 = 4-digit PIN, 2 = System Biometric / Screen Lock */
     val appLockMode: Int = AppLockMode.NONE,
     val pinHash: String = "",
+    val pinSalt: String = "",
     /** Adaptive Base Currency configuration */
     val currencyCode: String = "INR",
     val currencySymbol: String = "₹",
@@ -103,6 +105,7 @@ class SettingsStore(private val context: Context) {
         val blurOnStartup = booleanPreferencesKey("blur_on_startup")
         val appLockMode = intPreferencesKey("app_lock_mode")
         val pinHash = stringPreferencesKey("pin_hash")
+        val pinSalt = stringPreferencesKey("pin_salt")
         val currencyCode = stringPreferencesKey("currency_code")
         val currencySymbol = stringPreferencesKey("currency_symbol")
         val minorDigits = intPreferencesKey("minor_digits")
@@ -144,6 +147,7 @@ class SettingsStore(private val context: Context) {
             blurOnStartup = p[K.blurOnStartup] ?: false,
             appLockMode = p[K.appLockMode] ?: AppLockMode.NONE,
             pinHash = p[K.pinHash] ?: "",
+            pinSalt = p[K.pinSalt] ?: "",
             currencyCode = p[K.currencyCode] ?: "INR",
             currencySymbol = p[K.currencySymbol] ?: "₹",
             minorDigits = p[K.minorDigits] ?: 2,
@@ -175,7 +179,7 @@ class SettingsStore(private val context: Context) {
                 .mapNotNull { it.toLongOrNull()?.takeIf { id -> id > 0L } }
                 .toSet(),
         )
-    }
+    }.distinctUntilChanged()
 
     suspend fun current(): AppSettings = flow.first()
 
@@ -192,7 +196,20 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setAppLock(mode: Int, rawPin: String? = null) = context.tallyDataStore.edit {
         it[K.appLockMode] = mode
-        if (rawPin != null) it[K.pinHash] = hashPin(rawPin)
+        if (mode == AppLockMode.NONE) {
+            it[K.pinHash] = ""
+            it[K.pinSalt] = ""
+        } else if (rawPin != null) {
+            val salt = generatePinSalt()
+            it[K.pinSalt] = salt
+            it[K.pinHash] = hashPinSaltedV2(rawPin, salt)
+        }
+    }
+
+    suspend fun migratePinToSaltedV2(rawPin: String) = context.tallyDataStore.edit {
+        val salt = generatePinSalt()
+        it[K.pinSalt] = salt
+        it[K.pinHash] = hashPinSaltedV2(rawPin, salt)
     }
 
     suspend fun setCurrencySpec(spec: CurrencySpec) = context.tallyDataStore.edit {
@@ -240,6 +257,7 @@ class SettingsStore(private val context: Context) {
         it[K.blurOnStartup] = false
         it[K.appLockMode] = AppLockMode.NONE
         it[K.pinHash] = ""
+        it[K.pinSalt] = ""
         it[K.currencyCode] = "INR"
         it[K.currencySymbol] = "₹"
         it[K.minorDigits] = 2
@@ -462,10 +480,53 @@ class SettingsStore(private val context: Context) {
                 .joinToString(",") { "${it.key}:${it.value}" }
         }
 
-        fun hashPin(pin: String): String {
+        private const val PIN_V2_ITERATIONS = 10_000
+
+        fun generatePinSalt(): String {
+            val bytes = ByteArray(16)
+            java.security.SecureRandom().nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        fun hashPinLegacyV1(pin: String): String {
             val md = MessageDigest.getInstance("SHA-256")
             val bytes = md.digest(("tally_pin_salt_v1:$pin").toByteArray(Charsets.UTF_8))
             return bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        fun hashPin(pin: String): String = hashPinLegacyV1(pin)
+
+        fun hashPinSaltedV2(pin: String, salt: String): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            var digest = md.digest(("tally_pin_salt_v2:$salt:$pin").toByteArray(Charsets.UTF_8))
+            repeat(PIN_V2_ITERATIONS - 1) {
+                md.reset()
+                digest = md.digest(digest)
+            }
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        fun needsPinSaltMigration(pinSalt: String): Boolean = pinSalt.isEmpty()
+
+        fun verifyPin(enteredPin: String, expectedPinHash: String, pinSalt: String): Boolean {
+            if (expectedPinHash.isEmpty()) return false
+            val computed = if (pinSalt.isEmpty()) {
+                hashPinLegacyV1(enteredPin)
+            } else {
+                hashPinSaltedV2(enteredPin, pinSalt)
+            }
+            return MessageDigest.isEqual(
+                computed.toByteArray(Charsets.UTF_8),
+                expectedPinHash.toByteArray(Charsets.UTF_8),
+            )
+        }
+
+        fun computePinCooldownSeconds(failedAttempts: Int): Int = when {
+            failedAttempts < 5 -> 0
+            failedAttempts == 5 -> 30
+            failedAttempts == 6 -> 60
+            failedAttempts == 7 -> 120
+            else -> 300
         }
     }
 }

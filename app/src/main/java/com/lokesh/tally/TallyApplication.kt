@@ -16,8 +16,7 @@ class TallyApplication : Application() {
         super.onCreate()
         TallyReminders.ensureChannel(this)
         appScope.launch {
-            repository.ensureDefaultCurrenciesAndMasterData()
-            TallyReminders.rescheduleAll(this@TallyApplication, repository)
+            repository.runStartupMaintenanceOnce()
         }
     }
 }

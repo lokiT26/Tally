@@ -16,6 +16,9 @@ import com.lokesh.tally.util.TimelineCalculator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -62,6 +65,8 @@ class TallyRepository private constructor(val appContext: Context) {
     val dao: TallyDao = db.dao()
     val settings: SettingsStore = SettingsStore(appContext)
     private val smsInboxSyncMutex = Mutex()
+    private val startupMaintenanceMutex = Mutex()
+    @Volatile private var startupMaintenanceDone = false
 
     val currencies = dao.observeCurrencies()
     val accounts = dao.observeAccounts()
@@ -71,10 +76,27 @@ class TallyRepository private constructor(val appContext: Context) {
     val categories = dao.observeCategories()
     val people = dao.observePeople()
     val emiLoans = dao.observeEmiLoans()
-    val entriesWithItems = dao.observeAllEntriesWithItems()
+    val entriesWithItems: Flow<List<EntryWithItems>> = combine(
+        dao.observeAllEntriesOrdered(),
+        dao.observeAllLineItems(),
+        dao.observeAllEntrySplits(),
+    ) { entries, lineItems, splits ->
+        combineEntriesWithChildren(entries, lineItems, splits)
+    }.flowOn(Dispatchers.Default)
     val recurringRules = dao.observeRecurringRules()
     val pendingSmsItems = dao.observePendingSmsItems()
     val timelines = dao.observeTimelines()
+
+    suspend fun runStartupMaintenanceOnce() = withContext(Dispatchers.IO) {
+        if (startupMaintenanceDone) return@withContext
+        startupMaintenanceMutex.withLock {
+            if (startupMaintenanceDone) return@withLock
+            ensureDefaultCurrenciesAndMasterData()
+            cleanupOrphanStatementCreatedAccounts()
+            TallyReminders.rescheduleAll(appContext, this@TallyRepository)
+            startupMaintenanceDone = true
+        }
+    }
 
     companion object {
         @Volatile
@@ -87,6 +109,22 @@ class TallyRepository private constructor(val appContext: Context) {
         }
 
         fun splitSourceRef(incomeEntryId: Long): String = "split_src:$incomeEntryId"
+
+        internal fun combineEntriesWithChildren(
+            entries: List<LedgerEntry>,
+            lineItems: List<EntryLineItem>,
+            splits: List<EntrySplit>,
+        ): List<EntryWithItems> {
+            val itemsByEntry = if (lineItems.isEmpty()) emptyMap() else lineItems.groupBy { it.entryId }
+            val splitsByEntry = if (splits.isEmpty()) emptyMap() else splits.groupBy { it.entryId }
+            return entries.map { entry ->
+                EntryWithItems(
+                    entry = entry,
+                    items = itemsByEntry[entry.id].orEmpty(),
+                    splits = splitsByEntry[entry.id].orEmpty(),
+                )
+            }
+        }
 
         internal fun computeNextReminderEpochDay(
             currentNextEpochDay: Long,
@@ -677,8 +715,11 @@ class TallyRepository private constructor(val appContext: Context) {
     ) = withContext(Dispatchers.IO) {
         var createdBankId: Long? = null
         var createdCashId: Long? = null
+        var didSeed = false
         db.withTransaction {
             seedDefaultCurrenciesAndCategoriesIfEmptyInternal()
+            if (dao.getAllAccounts().isNotEmpty()) return@withTransaction
+            didSeed = true
             dao.upsertCurrency(
                 CurrencyProfile(
                     code = currencySpec.code,
@@ -754,9 +795,11 @@ class TallyRepository private constructor(val appContext: Context) {
             reconcileAllBalancesInternal()
         }
         settings.setCurrencySpec(currencySpec)
-        settings.setDefaultAccountId(createdBankId ?: createdCashId)
-        if (createdBankId != null) {
-            settings.markAccountBalanceAdjusted(createdBankId, Dates.todayEpochDay())
+        if (didSeed) {
+            settings.setDefaultAccountId(createdBankId ?: createdCashId)
+            if (createdBankId != null) {
+                settings.markAccountBalanceAdjusted(createdBankId, Dates.todayEpochDay())
+            }
         }
         settings.completeOnboarding(userName, hasSample = false, capMinor = monthlySpendCapMinor, useCap = useMonthlyCap)
         TallyReminders.rescheduleAll(appContext, this@TallyRepository)
@@ -764,8 +807,11 @@ class TallyRepository private constructor(val appContext: Context) {
 
     suspend fun seedRealisticSampleData(userName: String = "") = withContext(Dispatchers.IO) {
         var primaryBankId = 1L
+        var didSeed = false
         db.withTransaction {
             seedDefaultCurrenciesAndCategoriesIfEmptyInternal()
+            if (dao.getAllAccounts().isNotEmpty()) return@withTransaction
+            didSeed = true
             val today = Dates.todayEpochDay()
             val cats = dao.getAllCategories()
             val streams = dao.getAllIncomeStreams()
@@ -1097,7 +1143,9 @@ class TallyRepository private constructor(val appContext: Context) {
 
             reconcileAllBalancesInternal()
         }
-        settings.setDefaultAccountId(primaryBankId)
+        if (didSeed) {
+            settings.setDefaultAccountId(primaryBankId)
+        }
         settings.completeOnboarding(userName, hasSample = true, capMinor = 30_000_00L, useCap = true)
         TallyReminders.rescheduleAll(appContext, this@TallyRepository)
     }
@@ -1354,6 +1402,37 @@ class TallyRepository private constructor(val appContext: Context) {
             receiptBytes = photoBytes,
             dbSizeBytes = dbBytes,
             schemaVersion = schemaVersion,
+            isIntegrityChecked = true,
+        )
+    }
+
+    suspend fun getDatabaseSummaryReadOnly(): DatabaseHealthReport = withContext(Dispatchers.IO) {
+        val (entryCount, lineItemCount, accCount, fundCount, invCount) = db.withTransaction {
+            listOf(
+                dao.countEntries(),
+                dao.countLineItems(),
+                dao.getAllAccounts().count { !it.archived },
+                dao.getAllVirtualFunds().count { !it.archived },
+                dao.getAllInvestments().count { !it.archived },
+            )
+        }
+        val (photoCount, photoBytes) = ReceiptStorage.totalReceiptsBytes(appContext)
+        val dbFile = appContext.getDatabasePath(TallyDatabase.DB_NAME)
+        val walFile = File(dbFile.path + "-wal")
+        val dbBytes = (if (dbFile.exists()) dbFile.length() else 0L) + (if (walFile.exists()) walFile.length() else 0L)
+        val schemaVersion = db.openHelper.readableDatabase.version
+        DatabaseHealthReport(
+            verifiedOk = false,
+            entryCount = entryCount,
+            lineItemCount = lineItemCount,
+            accountCount = accCount,
+            fundCount = fundCount,
+            investmentCount = invCount,
+            receiptPhotoCount = photoCount,
+            receiptBytes = photoBytes,
+            dbSizeBytes = dbBytes,
+            schemaVersion = schemaVersion,
+            isIntegrityChecked = false,
         )
     }
 
@@ -1999,24 +2078,54 @@ class TallyRepository private constructor(val appContext: Context) {
 
     // ---------- Offline "Bring Your Own AI" Advisor ----------
 
+    private data class AiAdvisorSnapshot(
+        val settings: AppSettings,
+        val accounts: List<Account>,
+        val categories: List<Category>,
+        val streams: List<IncomeStream>,
+        val funds: List<VirtualFund>,
+        val investments: List<Investment>,
+        val emiLoans: List<EmiLoan>,
+        val people: List<Person>,
+        val entries: List<LedgerEntry>,
+    )
+
     suspend fun buildAiAdvisorPromptSuite(
         window: AiPromptWindow = AiPromptWindow.LAST_30_DAYS,
         maskNames: Boolean = false,
-    ): AiPromptSuite = withContext(Dispatchers.IO) {
-        AiAdvisorPrompts.buildSuite(
-            window = window,
-            maskNames = maskNames,
-            todayEpochDay = Dates.todayEpochDay(),
-            settings = settings.current(),
-            accounts = dao.getAllAccounts(),
-            categories = dao.getAllCategories(),
-            streams = dao.getAllIncomeStreams(),
-            funds = dao.getAllVirtualFunds(),
-            investments = dao.getAllInvestments(),
-            emiLoans = dao.getAllEmiLoans(),
-            people = dao.getAllPeople(),
-            entries = dao.getAllEntriesChronological(),
-        )
+    ): AiPromptSuite {
+        val snap = withContext(Dispatchers.IO) {
+            val curSettings = settings.current()
+            db.withTransaction {
+                AiAdvisorSnapshot(
+                    settings = curSettings,
+                    accounts = dao.getAllAccounts(),
+                    categories = dao.getAllCategories(),
+                    streams = dao.getAllIncomeStreams(),
+                    funds = dao.getAllVirtualFunds(),
+                    investments = dao.getAllInvestments(),
+                    emiLoans = dao.getAllEmiLoans(),
+                    people = dao.getAllPeople(),
+                    entries = dao.getAllEntriesChronological(),
+                )
+            }
+        }
+        return withContext(Dispatchers.Default) {
+            AiAdvisorPrompts.buildSuite(
+                window = window,
+                maskNames = maskNames,
+                todayEpochDay = Dates.todayEpochDay(),
+                settings = snap.settings,
+                accounts = snap.accounts,
+                categories = snap.categories,
+                streams = snap.streams,
+                funds = snap.funds,
+                investments = snap.investments,
+                emiLoans = snap.emiLoans,
+                people = snap.people,
+                entries = snap.entries,
+            )
+        }
     }
 
     suspend fun undoImportBatchById(
@@ -2140,12 +2249,14 @@ class TallyRepository private constructor(val appContext: Context) {
     }
 
     private suspend fun pruneUnreferencedReceiptFilesInternal(minAgeMillis: Long = 0L) {
+        val receiptFiles = ReceiptStorage.receiptsDir(appContext).listFiles()?.filter { it.isFile }
+        if (receiptFiles.isNullOrEmpty()) return
         val referenced = dao.getDistinctAttachmentPaths()
             .map { p -> File(p).name }
             .toSet()
         val now = System.currentTimeMillis()
-        ReceiptStorage.receiptsDir(appContext).listFiles()?.forEach { f ->
-            if (f.isFile && f.name !in referenced && (minAgeMillis <= 0L || now - f.lastModified() >= minAgeMillis)) {
+        receiptFiles.forEach { f ->
+            if (f.name !in referenced && (minAgeMillis <= 0L || now - f.lastModified() >= minAgeMillis)) {
                 runCatching { f.delete() }
             }
         }

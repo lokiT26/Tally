@@ -4044,4 +4044,223 @@ class TallyCoreTest {
         assertEquals(3.5, validObj["f"])
         assertEquals(100.0, validObj["e"])
     }
+
+    @Test
+    fun phase5_statementEditMergePinSaltMigrationAndAiPrompts_allPass() {
+        val today = LocalDate.of(2026, 12, 20).toEpochDay()
+
+        // 1. StatementImportUiState row-edit merging across scope/account changes
+        val raw0 = RawStatementRow(0, today, null, "UPI-SWIGGY", "111122223333", 500_00L, false)
+        val raw1 = RawStatementRow(1, today, null, "TRANSFER TO SELF", "444455556666", 1_000_00L, false)
+        val raw2 = RawStatementRow(2, today, null, "UPI-METRO", "777788889999", 200_00L, false)
+
+        val prevRows = listOf(
+            PreparedStatementRow(
+                rowIndex = 0, rawRow = raw0, selected = false, detectedType = EntryType.EXPENSE,
+                suggestedTitle = "Custom Swiggy Lunch", cleanCounterparty = "Swiggy", referenceId = "111122223333",
+                accountId = 1L, suggestedCategoryId = 9L,
+                splits = listOf(com.lokesh.tally.util.StatementRowSplit(personId = 4L, amountMinor = 250_00L)),
+            ),
+            PreparedStatementRow(
+                rowIndex = 1, rawRow = raw1, selected = true, detectedType = EntryType.ACCOUNT_TRANSFER,
+                suggestedTitle = "To New Account", cleanCounterparty = "Self", referenceId = "444455556666",
+                accountId = 1L, targetAccountId = 2L,
+            ),
+            PreparedStatementRow(
+                rowIndex = 2, rawRow = raw2, selected = true, detectedType = EntryType.EXPENSE,
+                suggestedTitle = "Old Auto Metro", cleanCounterparty = "Metro", referenceId = "777788889999",
+                accountId = 1L,
+            ),
+        )
+        val freshRows = listOf(
+            PreparedStatementRow(
+                rowIndex = 0, rawRow = raw0, selected = true, detectedType = EntryType.EXPENSE,
+                suggestedTitle = "Swiggy", cleanCounterparty = "Swiggy", referenceId = "111122223333",
+                accountId = 2L,
+                duplicateStatus = com.lokesh.tally.util.StatementDuplicateStatus.EXACT_REF_MATCH,
+                matchedExistingTitle = "Swiggy Order",
+            ),
+            PreparedStatementRow(
+                rowIndex = 1, rawRow = raw1, selected = true, detectedType = EntryType.EXPENSE,
+                suggestedTitle = "Self Transfer", cleanCounterparty = "Self", referenceId = "444455556666",
+                accountId = 2L,
+            ),
+            PreparedStatementRow(
+                rowIndex = 2, rawRow = raw2, selected = true, detectedType = EntryType.EXPENSE,
+                suggestedTitle = "Fresh Metro", cleanCounterparty = "Metro", referenceId = "777788889999",
+                accountId = 2L,
+            ),
+        )
+        val merged = com.lokesh.tally.ui.TallyViewModel.mergeEditedStatementRows(
+            previousRows = prevRows,
+            editedRowIndices = setOf(0, 1),
+            previousStatementAccountId = 1L,
+            newlyPreparedRows = freshRows,
+            newStatementAccountId = 2L,
+        )
+        // Edited row 0 keeps user edits while adopting fresh accountId & duplicate status
+        assertFalse(merged[0].selected)
+        assertEquals("Custom Swiggy Lunch", merged[0].suggestedTitle)
+        assertEquals(9L, merged[0].suggestedCategoryId)
+        assertEquals(1, merged[0].splits.size)
+        assertEquals(2L, merged[0].accountId)
+        assertEquals(com.lokesh.tally.util.StatementDuplicateStatus.EXACT_REF_MATCH, merged[0].duplicateStatus)
+        assertEquals("Swiggy Order", merged[0].matchedExistingTitle)
+        // Edited row 1 drops targetAccountId when it collides with newStatementAccountId
+        assertEquals(EntryType.ACCOUNT_TRANSFER, merged[1].detectedType)
+        assertNull(merged[1].targetAccountId)
+        // Unedited row 2 takes fresh result verbatim
+        assertEquals("Fresh Metro", merged[2].suggestedTitle)
+        assertEquals(2L, merged[2].accountId)
+
+        // 2. Trap #1: Backward-compatible v1 -> v2 salted PIN verification, migration & cooldown
+        val legacyHash = SettingsStore.hashPin("1234")
+        assertTrue(SettingsStore.needsPinSaltMigration(""))
+        assertTrue(SettingsStore.verifyPin("1234", legacyHash, ""))
+        assertFalse(SettingsStore.verifyPin("9999", legacyHash, ""))
+
+        val salt1 = SettingsStore.generatePinSalt()
+        val salt2 = SettingsStore.generatePinSalt()
+        assertEquals(32, salt1.length)
+        assertFalse(SettingsStore.needsPinSaltMigration(salt1))
+        val v2Hash1 = SettingsStore.hashPinSaltedV2("1234", salt1)
+        val v2Hash2 = SettingsStore.hashPinSaltedV2("1234", salt2)
+        assertNotEquals(v2Hash1, v2Hash2)
+        assertTrue(SettingsStore.verifyPin("1234", v2Hash1, salt1))
+        assertFalse(SettingsStore.verifyPin("0000", v2Hash1, salt1))
+
+        assertEquals(0, SettingsStore.computePinCooldownSeconds(1))
+        assertEquals(0, SettingsStore.computePinCooldownSeconds(4))
+        assertEquals(30, SettingsStore.computePinCooldownSeconds(5))
+        assertEquals(60, SettingsStore.computePinCooldownSeconds(6))
+        assertEquals(120, SettingsStore.computePinCooldownSeconds(7))
+        assertEquals(300, SettingsStore.computePinCooldownSeconds(8))
+        assertEquals(300, SettingsStore.computePinCooldownSeconds(12))
+
+        // 3. Single-pass AiAdvisorPrompts.buildSuite works cleanly with refunds, essential spends & cards
+        val bank = Account(id = 1L, name = "HDFC Bank", kind = AccountKind.BANK, cachedBalanceMinor = 50_000_00L)
+        val card = Account(id = 2L, name = "HDFC Card", kind = AccountKind.CREDIT_CARD, cachedBalanceMinor = 5_000_00L, creditLimitMinor = 100_000_00L, billingDayOfMonth = 15, dueDayOfMonth = 5)
+        val foodCat = Category(id = 1L, name = "Groceries", isEssential = true)
+        val salaryStream = IncomeStream(id = 1L, name = "Salary")
+        val sampleEntries = listOf(
+            LedgerEntry(id = 1L, type = EntryType.INCOME, amountMinor = 80_000_00L, baseAmountMinor = 80_000_00L, title = "Salary", epochDay = today - 5L, accountId = 1L, incomeStreamId = 1L),
+            LedgerEntry(id = 2L, type = EntryType.EXPENSE, amountMinor = 3_000_00L, baseAmountMinor = 3_000_00L, title = "Groceries", epochDay = today - 3L, accountId = 1L, categoryId = 1L),
+            LedgerEntry(id = 3L, type = EntryType.INCOME, amountMinor = 500_00L, baseAmountMinor = 500_00L, title = "Refund", epochDay = today - 2L, accountId = 1L, categoryId = 1L, incomeStreamId = null),
+            LedgerEntry(id = 4L, type = EntryType.EXPENSE, amountMinor = 5_000_00L, baseAmountMinor = 5_000_00L, title = "Flight", epochDay = today - 1L, accountId = 2L, categoryId = 1L),
+        )
+        val suite = com.lokesh.tally.util.AiAdvisorPrompts.buildSuite(
+            window = com.lokesh.tally.util.AiPromptWindow.LAST_30_DAYS,
+            maskNames = false,
+            todayEpochDay = today,
+            settings = AppSettings(),
+            accounts = listOf(bank, card),
+            categories = listOf(foodCat),
+            streams = listOf(salaryStream),
+            funds = emptyList(),
+            investments = emptyList(),
+            emiLoans = emptyList(),
+            people = emptyList(),
+            entries = sampleEntries,
+        )
+        assertTrue(suite.hasAnyLedgerData)
+        assertEquals(4, suite.windowEntryCount)
+        assertEquals(4, suite.cards.size)
+        assertTrue(suite.cards.first().prompt.contains("Groceries"))
+    }
+
+    @Test
+    fun phase6_flatCombineSinglePassMetricsAndTimelineBatch_allPass() {
+        val today = LocalDate.of(2026, 12, 20).toEpochDay()
+        val nowYm = java.time.YearMonth.of(2026, 12)
+
+        // 1. Flat 3-flow combineEntriesWithChildren preserves order, children & rawSms (Trap #5)
+        val e1 = LedgerEntry(
+            id = 10L, type = EntryType.EXPENSE, amountMinor = 500_00L, baseAmountMinor = 500_00L,
+            title = "Dinner w/ Aman", rawSms = "AX-HDFCBK-S|Rs 500 debited to swiggy@icici",
+            epochDay = today, accountId = 1L, categoryId = 1L, timelineId = 1L,
+            splitRecoverableMinor = 250_00L, personId = 5L,
+        )
+        val e2 = LedgerEntry(
+            id = 11L, type = EntryType.INCOME, amountMinor = 100_00L, baseAmountMinor = 100_00L,
+            title = "Refund", rawSms = "AX-HDFCBK-S|Rs 100 credited refund",
+            epochDay = today, accountId = 1L, categoryId = 1L, incomeStreamId = null, timelineId = 1L,
+        )
+        val e3 = LedgerEntry(
+            id = 12L, type = EntryType.EXPENSE, amountMinor = 2_000_00L, baseAmountMinor = 2_000_00L,
+            title = "Hotel", epochDay = today - 2L, accountId = 2L, categoryId = 1L, timelineId = 2L,
+        )
+        val e4 = LedgerEntry(
+            id = 13L, type = EntryType.INCOME, amountMinor = 60_000_00L, baseAmountMinor = 60_000_00L,
+            title = "Salary", epochDay = today - 5L, accountId = 1L, incomeStreamId = 1L,
+        )
+        val li1 = EntryLineItem(id = 1L, entryId = 10L, title = "Paneer", amountMinor = 250_00L, sortOrder = 0)
+        val sp1 = EntrySplit(id = 1L, entryId = 10L, personId = 5L, amountMinor = 250_00L)
+
+        val combined = TallyRepository.combineEntriesWithChildren(
+            entries = listOf(e1, e2, e3, e4),
+            lineItems = listOf(li1),
+            splits = listOf(sp1),
+        )
+        assertEquals(listOf(10L, 11L, 12L, 13L), combined.map { it.entry.id })
+        assertEquals(e1.rawSms, combined[0].entry.rawSms)
+        assertEquals(listOf(li1), combined[0].items)
+        assertEquals(listOf(sp1), combined[0].splits)
+        assertTrue(combined[2].items.isEmpty())
+        assertTrue(combined[2].splits.isEmpty())
+
+        // 2. TimelineCalculator.computeSummariesBatch matches per-trip computeSummary identically
+        val bank = Account(id = 1L, name = "Bank", kind = AccountKind.BANK, cachedBalanceMinor = 50_000_00L)
+        val card = Account(id = 2L, name = "Card", kind = AccountKind.CREDIT_CARD, cachedBalanceMinor = -500_00L, creditLimitMinor = 50_000_00L, billingDayOfMonth = 15, dueDayOfMonth = 5)
+        val cats = listOf(Category(id = 1L, name = "Food", isEssential = true))
+        val catsMap = cats.associateBy { it.id }
+        val accsMap = listOf(bank, card).associateBy { it.id }
+        val trip1 = TimelineEvent(id = 1L, name = "Goa", startEpochDay = today - 1L, endEpochDay = today, isActive = true)
+        val trip2 = TimelineEvent(id = 2L, name = "Pune", startEpochDay = today - 3L, endEpochDay = today - 1L, isActive = false)
+        val batch = com.lokesh.tally.util.TimelineCalculator.computeSummariesBatch(
+            timelines = listOf(trip1, trip2),
+            allEntries = combined,
+            categoriesById = catsMap,
+            accountsById = accsMap,
+            todayEpochDay = today,
+        )
+        assertEquals(
+            com.lokesh.tally.util.TimelineCalculator.computeSummary(trip1, combined, catsMap, accsMap, today),
+            batch[0],
+        )
+        assertEquals(
+            com.lokesh.tally.util.TimelineCalculator.computeSummary(trip2, combined, catsMap, accsMap, today),
+            batch[1],
+        )
+
+        // 3. Single-pass TallyViewModel.computeDashboardMetrics accuracy
+        val metrics = com.lokesh.tally.ui.TallyViewModel.computeDashboardMetrics(
+            settings = AppSettings(useMonthlySpendCap = true, monthlySpendCapMinor = 30_000_00L),
+            accounts = listOf(bank, card),
+            funds = listOf(VirtualFund(id = 1L, name = "Emergency", fundType = FundType.EMERGENCY, allocatedMinor = 60_000_00L)),
+            investments = listOf(Investment(id = 1L, name = "Nifty", investedPrincipalMinor = 40_000_00L)),
+            categories = cats,
+            people = listOf(Person(id = 5L, name = "Aman", netBalanceMinor = 250_00L)),
+            emiLoans = emptyList(),
+            entries = combined,
+            rules = emptyList(),
+            todayEpochDay = today,
+            nowYm = nowYm,
+        )
+        assertEquals(150_00L, metrics.spentTodayMinor) // 250 personal - 100 refund
+        assertEquals(2_150_00L, metrics.routineSpentThisMonthMinor) // 250 + 2000 - 100 refund
+        assertEquals(60_000_00L, metrics.incomeThisMonthMinor) // refund excluded
+        assertEquals(500_00L, metrics.totalCardCreditSurplusMinor)
+        assertEquals(90_750_00L, metrics.trueNetWorthMinor) // 50k + 40k + 250 + 500
+        assertTrue(metrics.emergencyRunwayMonths > 0f)
+        assertEquals(1, metrics.creditCards.size)
+
+        // 4. TitleTagParser.collectKnownPeopleLower fast `w/` skip guard preserves all names
+        val known = TitleTagParser.collectKnownPeopleLower(
+            entries = combined + EntryWithItems(
+                LedgerEntry(id = 14L, type = EntryType.EXPENSE, amountMinor = 100_00L, title = "Tea W/ Priya", epochDay = today)
+            ),
+            people = listOf(Person(id = 9L, name = "Rahul")),
+        )
+        assertEquals(setOf("rahul", "aman", "priya"), known)
+    }
 }

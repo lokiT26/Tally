@@ -39,11 +39,36 @@ import com.lokesh.tally.ui.theme.tally
 import com.lokesh.tally.util.CurrencySpec
 import com.lokesh.tally.util.Dates
 import com.lokesh.tally.util.MoneyFormat
+import com.lokesh.tally.util.ParsedTitleTags
 import com.lokesh.tally.util.TitleTagParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.Locale
+
+private val ledgerWhitespaceRegex = Regex("""\s+""")
+
+private data class DayLedgerGroup(
+    val epochDay: Long,
+    val items: List<EntryWithItems>,
+    val dayIncome: Long,
+    val daySpend: Long,
+    val dayRefundSurplus: Long,
+)
+
+private data class LedgerDerivedState(
+    val distinctPlaces: List<String> = emptyList(),
+    val distinctPeople: List<String> = emptyList(),
+    val dayActivity: Map<Long, DayActivity> = emptyMap(),
+    val filtered: List<EntryWithItems> = emptyList(),
+    val dayGroups: List<DayLedgerGroup> = emptyList(),
+    val filterNetIn: Long = 0L,
+    val filterNetRefundSurplus: Long = 0L,
+    val filterNetSpent: Long = 0L,
+)
 
 internal sealed interface AmountQuery {
     data class Exact(val minor: Long, val toleranceMinor: Long) : AmountQuery
@@ -104,6 +129,7 @@ fun LedgerScreen(
     investments: List<Investment>,
     people: List<Person>,
     timelines: List<TimelineEvent> = emptyList(),
+    knownPeopleLower: Set<String> = emptySet(),
     autoFocusSearch: Boolean = false,
     onCloseOverlayIfSearch: (() -> Unit)? = null,
     onOpenTimelineDetail: (Long) -> Unit = {},
@@ -160,183 +186,226 @@ fun LedgerScreen(
     val peopleById = remember(people) { people.associateBy { it.id } }
     val timelinesById = remember(timelines) { timelines.associateBy { it.id } }
 
-    val knownPeopleLower = remember(entries, people) {
-        TitleTagParser.collectKnownPeopleLower(entries, people)
-    }
-
-    val parsedTagsByEntryId = remember(entries, knownPeopleLower) {
-        entries.associate { item ->
-            item.entry.id to TitleTagParser.extractForEntry(
-                entryType = item.entry.type,
-                rawTitle = item.entry.title,
-                fallbackMerchant = item.entry.merchantOrPerson,
-                knownPeopleLower = knownPeopleLower,
-            )
+    var debouncedQuery by remember { mutableStateOf(query) }
+    LaunchedEffect(query) {
+        if (query.isEmpty()) {
+            debouncedQuery = ""
+        } else {
+            delay(180L)
+            debouncedQuery = query
         }
     }
 
-    val distinctPlaces = remember(parsedTagsByEntryId) {
-        val counts = LinkedHashMap<String, Pair<String, Int>>()
-        for (tags in parsedTagsByEntryId.values) {
-            val p = tags.place.trim()
-            if (p.isNotEmpty()) {
-                val key = p.lowercase(Locale.ROOT)
-                val prev = counts[key]
-                counts[key] = (prev?.first ?: p) to ((prev?.second ?: 0) + 1)
-            }
-        }
-        counts.values
-            .sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first.lowercase(Locale.ROOT) })
-            .map { it.first }
-    }
-
-    val distinctPeople = remember(entries, people, peopleById, parsedTagsByEntryId) {
-        val counts = LinkedHashMap<String, Pair<String, Int>>()
-        fun bump(rawName: String, weight: Int) {
-            val n = rawName.trim()
-            if (n.isEmpty()) return
-            val key = n.lowercase(Locale.ROOT)
-            val prev = counts[key]
-            counts[key] = (prev?.first ?: n) to ((prev?.second ?: 0) + weight)
-        }
-        people.forEach { bump(it.name, 0) }
-        for (item in entries) {
-            val e = item.entry
-            e.personId?.let { peopleById[it]?.name }?.let { bump(it, 1) }
-            item.splits.forEach { sp -> peopleById[sp.personId]?.name?.let { bump(it, 1) } }
-            parsedTagsByEntryId[e.id]?.people?.forEach { bump(it, 1) }
-        }
-        counts.values
-            .sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first.lowercase(Locale.ROOT) })
-            .map { it.first }
-    }
-
-    // Activity map for calendar dots (Expense/Refund = red/green, Income = green, Invest/Transfer/IOU = blue)
-    val dayActivity = remember(entries, accountsById) {
-        val map = HashMap<Long, DayActivity>()
-        for (item in entries) {
-            val d = item.entry.epochDay
-            val cur = map[d] ?: DayActivity()
-            val isRefund = com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(item.entry, accountsById)
-            val isExp = item.entry.type == EntryType.EXPENSE
-            val isInc = item.entry.type == EntryType.INCOME && !isRefund
-            map[d] = DayActivity(
-                hasExpense = cur.hasExpense || isExp,
-                hasIncome = cur.hasIncome || isInc,
-                hasOther = cur.hasOther || (!isExp && !isInc),
-            )
-        }
-        map
-    }
-
-    val filtered = remember(
-        entries, query, filterByDateMode, selectedEpochDay, viewingMonth,
+    val derived by produceState(
+        initialValue = LedgerDerivedState(),
+        entries, debouncedQuery, filterByDateMode, selectedEpochDay, viewingMonth,
         onlyPinnedWarranty, onlyWithReceipt, selectedAccountFilter, selectedPlaceFilter, selectedPersonFilter,
-        selectedTimelineFilter, selectedTypeFilter, parsedTagsByEntryId,
-        accountsById, categoriesById, streamsById, fundsById, investmentsById, peopleById, timelinesById, spec
+        selectedTimelineFilter, selectedTypeFilter, knownPeopleLower, people,
+        accountsById, categoriesById, streamsById, fundsById, investmentsById, peopleById, timelinesById, spec,
     ) {
-        val trimmed = query.trim()
-        val amtQuery = parseAmountQuery(trimmed, spec)
-        val tokens = if (trimmed.isNotEmpty()) {
-            trimmed.lowercase(Locale.ROOT).split(Regex("""\s+""")).filter { it.isNotBlank() }
-        } else emptyList()
+        value = withContext(Dispatchers.Default) {
+            val parsedTagsByEntryId = HashMap<Long, ParsedTitleTags>(entries.size)
+            val placeCounts = LinkedHashMap<String, Pair<String, Int>>()
+            val peopleCounts = LinkedHashMap<String, Pair<String, Int>>()
+            fun bumpPerson(rawName: String, weight: Int) {
+                val n = rawName.trim()
+                if (n.isEmpty()) return
+                val key = n.lowercase(Locale.ROOT)
+                val prev = peopleCounts[key]
+                peopleCounts[key] = (prev?.first ?: n) to ((prev?.second ?: 0) + weight)
+            }
+            people.forEach { bumpPerson(it.name, 0) }
+            val dayActivityMap = HashMap<Long, DayActivity>()
 
-        fun matchesAmount(minor: Long, q: AmountQuery): Boolean = when (q) {
-            is AmountQuery.Exact -> minor in q.minor..(q.minor + q.toleranceMinor)
-            is AmountQuery.Range -> minor in q.minMinor..q.maxMinor
-        }
-
-        val monthStart = viewingMonth.atDay(1).toEpochDay()
-        val monthEnd = viewingMonth.atEndOfMonth().toEpochDay()
-
-        entries.filter { item ->
-            val e = item.entry
-            if (onlyPinnedWarranty && !e.pinned) return@filter false
-            if (onlyWithReceipt && e.attachmentPath.isNullOrBlank()) return@filter false
-            if (selectedAccountFilter != null && e.accountId != selectedAccountFilter && e.targetAccountId != selectedAccountFilter) {
-                return@filter false
-            }
-            val parsedTags = parsedTagsByEntryId[e.id]
-            if (selectedPlaceFilter != null) {
-                val entryPlace = parsedTags?.place.orEmpty()
-                if (!entryPlace.equals(selectedPlaceFilter, ignoreCase = true)) return@filter false
-            }
-            if (selectedPersonFilter != null) {
-                val matchesEntityPerson = e.personId?.let { peopleById[it]?.name }?.equals(selectedPersonFilter, ignoreCase = true) == true
-                val matchesSplitPerson = item.splits.any { sp -> peopleById[sp.personId]?.name?.equals(selectedPersonFilter, ignoreCase = true) == true }
-                val matchesInlinePerson = parsedTags?.people?.any { it.equals(selectedPersonFilter, ignoreCase = true) } == true
-                if (!matchesEntityPerson && !matchesSplitPerson && !matchesInlinePerson) return@filter false
-            }
-            if (selectedTimelineFilter != null && e.timelineId != selectedTimelineFilter) {
-                return@filter false
-            }
-            val isRefund = com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById)
-            when (selectedTypeFilter) {
-                LedgerTypeFilter.ALL -> Unit
-                LedgerTypeFilter.EXPENSE -> if (e.type != EntryType.EXPENSE && !isRefund) return@filter false
-                LedgerTypeFilter.INCOME -> if (e.type != EntryType.INCOME || isRefund) return@filter false
-                LedgerTypeFilter.INVEST -> if (e.type != EntryType.INVEST_BUY && e.type != EntryType.INVEST_SELL) return@filter false
-                LedgerTypeFilter.TRANSFERS -> if (e.type != EntryType.CARD_BILL_PAYMENT && e.type != EntryType.ACCOUNT_TRANSFER && e.type != EntryType.FUND_ALLOCATION && e.type != EntryType.FUND_RELEASE && e.type != EntryType.LOAN_EMI_PAYMENT) return@filter false
-                LedgerTypeFilter.SPLITS_AND_IOUS -> {
-                    val isSplitOrIou = e.splitRecoverableMinor > 0L ||
-                        item.splits.isNotEmpty() ||
-                        e.type == EntryType.IOU_LEND ||
-                        e.type == EntryType.IOU_BORROW ||
-                        e.type == EntryType.IOU_SETTLE_IN ||
-                        e.type == EntryType.IOU_SETTLE_OUT
-                    if (!isSplitOrIou) return@filter false
+            for (item in entries) {
+                val e = item.entry
+                val tags = TitleTagParser.extractForEntry(
+                    entryType = e.type,
+                    rawTitle = e.title,
+                    fallbackMerchant = e.merchantOrPerson,
+                    knownPeopleLower = knownPeopleLower,
+                )
+                parsedTagsByEntryId[e.id] = tags
+                val p = tags.place.trim()
+                if (p.isNotEmpty()) {
+                    val key = p.lowercase(Locale.ROOT)
+                    val prev = placeCounts[key]
+                    placeCounts[key] = (prev?.first ?: p) to ((prev?.second ?: 0) + 1)
                 }
-            }
-            when (filterByDateMode) {
-                1 -> if (e.epochDay !in monthStart..monthEnd) return@filter false
-                2 -> if (e.epochDay != selectedEpochDay) return@filter false
-            }
-            if (trimmed.isNotEmpty()) {
-                val catName = e.categoryId?.let { categoriesById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
-                val accName = e.accountId?.let { accountsById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
-                val targetAccName = e.targetAccountId?.let { accountsById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
-                val stName = e.incomeStreamId?.let { streamsById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
-                val fnName = e.virtualFundId?.let { fundsById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
-                val invName = e.investmentId?.let { investmentsById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
-                val personName = e.personId?.let { peopleById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
-                val splitPeopleNames = if (item.splits.isNotEmpty()) {
-                    item.splits.joinToString(" ") { sp -> peopleById[sp.personId]?.name?.lowercase(Locale.ROOT).orEmpty() }
-                } else ""
-                val worthLabel = when (e.worthItTag) {
-                    WorthItTag.WORTH_IT -> "worth it"
-                    WorthItTag.IMPULSE -> "impulse"
-                    else -> ""
-                }
-                val placeLower = parsedTags?.place?.lowercase(Locale.ROOT).orEmpty()
-                val placeSearchTokens = if (placeLower.isNotBlank()) "@$placeLower @${placeLower.replace(" ", "")}" else ""
-                val allEntryPeople = buildList {
-                    if (personName.isNotBlank()) add(personName)
-                    item.splits.forEach { sp -> peopleById[sp.personId]?.name?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }?.let(::add) }
-                    parsedTags?.people?.forEach { add(it.lowercase(Locale.ROOT)) }
-                }
-                val peopleSearchTokens = allEntryPeople.joinToString(" ") { p -> "$p w/$p w/${p.replace(" ", "")}" }
-                val refundToken = if (isRefund) "refund" else ""
-                val tripName = e.timelineId?.let { timelinesById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
-                val hay = "${e.searchableText} $catName $accName $targetAccName $stName $fnName $invName $worthLabel $refundToken $tripName $placeSearchTokens $peopleSearchTokens"
-                val matchesText = tokens.isNotEmpty() && tokens.all { hay.contains(it) }
+                e.personId?.let { peopleById[it]?.name }?.let { bumpPerson(it, 1) }
+                item.splits.forEach { sp -> peopleById[sp.personId]?.name?.let { bumpPerson(it, 1) } }
+                tags.people.forEach { bumpPerson(it, 1) }
 
-                val matchesAmt = if (amtQuery != null) {
-                    matchesAmount(e.amountMinor, amtQuery) ||
-                        matchesAmount(e.baseAmountMinor, amtQuery) ||
-                        (e.type == EntryType.EXPENSE && e.splitRecoverableMinor > 0L && matchesAmount(e.personalExpenseMinor, amtQuery)) ||
-                        item.items.any { li -> matchesAmount(li.amountMinor, amtQuery) } ||
-                        item.splits.any { sp -> matchesAmount(sp.amountMinor, amtQuery) }
-                } else false
-
-                if (!matchesAmt && !matchesText) return@filter false
+                val d = e.epochDay
+                val cur = dayActivityMap[d] ?: DayActivity()
+                val isRefund = com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById)
+                val isExp = e.type == EntryType.EXPENSE
+                val isInc = e.type == EntryType.INCOME && !isRefund
+                dayActivityMap[d] = DayActivity(
+                    hasExpense = cur.hasExpense || isExp,
+                    hasIncome = cur.hasIncome || isInc,
+                    hasOther = cur.hasOther || (!isExp && !isInc),
+                )
             }
-            true
+
+            val distinctPlaces = placeCounts.values
+                .sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first.lowercase(Locale.ROOT) })
+                .map { it.first }
+            val distinctPeople = peopleCounts.values
+                .sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first.lowercase(Locale.ROOT) })
+                .map { it.first }
+
+            val trimmed = debouncedQuery.trim()
+            val amtQuery = parseAmountQuery(trimmed, spec)
+            val tokens = if (trimmed.isNotEmpty()) {
+                trimmed.lowercase(Locale.ROOT).split(ledgerWhitespaceRegex).filter { it.isNotBlank() }
+            } else emptyList()
+
+            fun matchesAmount(minor: Long, q: AmountQuery): Boolean = when (q) {
+                is AmountQuery.Exact -> minor in q.minor..(q.minor + q.toleranceMinor)
+                is AmountQuery.Range -> minor in q.minMinor..q.maxMinor
+            }
+
+            val monthStart = viewingMonth.atDay(1).toEpochDay()
+            val monthEnd = viewingMonth.atEndOfMonth().toEpochDay()
+
+            val filteredList = entries.filter { item ->
+                val e = item.entry
+                if (onlyPinnedWarranty && !e.pinned) return@filter false
+                if (onlyWithReceipt && e.attachmentPath.isNullOrBlank()) return@filter false
+                if (selectedAccountFilter != null && e.accountId != selectedAccountFilter && e.targetAccountId != selectedAccountFilter) {
+                    return@filter false
+                }
+                val parsedTags = parsedTagsByEntryId[e.id]
+                if (selectedPlaceFilter != null) {
+                    val entryPlace = parsedTags?.place.orEmpty()
+                    if (!entryPlace.equals(selectedPlaceFilter, ignoreCase = true)) return@filter false
+                }
+                if (selectedPersonFilter != null) {
+                    val matchesEntityPerson = e.personId?.let { peopleById[it]?.name }?.equals(selectedPersonFilter, ignoreCase = true) == true
+                    val matchesSplitPerson = item.splits.any { sp -> peopleById[sp.personId]?.name?.equals(selectedPersonFilter, ignoreCase = true) == true }
+                    val matchesInlinePerson = parsedTags?.people?.any { it.equals(selectedPersonFilter, ignoreCase = true) } == true
+                    if (!matchesEntityPerson && !matchesSplitPerson && !matchesInlinePerson) return@filter false
+                }
+                if (selectedTimelineFilter != null && e.timelineId != selectedTimelineFilter) {
+                    return@filter false
+                }
+                val isRefund = com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById)
+                when (selectedTypeFilter) {
+                    LedgerTypeFilter.ALL -> Unit
+                    LedgerTypeFilter.EXPENSE -> if (e.type != EntryType.EXPENSE && !isRefund) return@filter false
+                    LedgerTypeFilter.INCOME -> if (e.type != EntryType.INCOME || isRefund) return@filter false
+                    LedgerTypeFilter.INVEST -> if (e.type != EntryType.INVEST_BUY && e.type != EntryType.INVEST_SELL) return@filter false
+                    LedgerTypeFilter.TRANSFERS -> if (e.type != EntryType.CARD_BILL_PAYMENT && e.type != EntryType.ACCOUNT_TRANSFER && e.type != EntryType.FUND_ALLOCATION && e.type != EntryType.FUND_RELEASE && e.type != EntryType.LOAN_EMI_PAYMENT) return@filter false
+                    LedgerTypeFilter.SPLITS_AND_IOUS -> {
+                        val isSplitOrIou = e.splitRecoverableMinor > 0L ||
+                            item.splits.isNotEmpty() ||
+                            e.type == EntryType.IOU_LEND ||
+                            e.type == EntryType.IOU_BORROW ||
+                            e.type == EntryType.IOU_SETTLE_IN ||
+                            e.type == EntryType.IOU_SETTLE_OUT
+                        if (!isSplitOrIou) return@filter false
+                    }
+                }
+                when (filterByDateMode) {
+                    1 -> if (e.epochDay !in monthStart..monthEnd) return@filter false
+                    2 -> if (e.epochDay != selectedEpochDay) return@filter false
+                }
+                if (trimmed.isNotEmpty()) {
+                    val catName = e.categoryId?.let { categoriesById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
+                    val accName = e.accountId?.let { accountsById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
+                    val targetAccName = e.targetAccountId?.let { accountsById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
+                    val stName = e.incomeStreamId?.let { streamsById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
+                    val fnName = e.virtualFundId?.let { fundsById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
+                    val invName = e.investmentId?.let { investmentsById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
+                    val personName = e.personId?.let { peopleById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
+                    val worthLabel = when (e.worthItTag) {
+                        WorthItTag.WORTH_IT -> "worth it"
+                        WorthItTag.IMPULSE -> "impulse"
+                        else -> ""
+                    }
+                    val placeLower = parsedTags?.place?.lowercase(Locale.ROOT).orEmpty()
+                    val placeSearchTokens = if (placeLower.isNotBlank()) "@$placeLower @${placeLower.replace(" ", "")}" else ""
+                    val allEntryPeople = buildList {
+                        if (personName.isNotBlank()) add(personName)
+                        item.splits.forEach { sp -> peopleById[sp.personId]?.name?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }?.let(::add) }
+                        parsedTags?.people?.forEach { add(it.lowercase(Locale.ROOT)) }
+                    }
+                    val peopleSearchTokens = allEntryPeople.joinToString(" ") { p -> "$p w/$p w/${p.replace(" ", "")}" }
+                    val refundToken = if (isRefund) "refund" else ""
+                    val tripName = e.timelineId?.let { timelinesById[it]?.name?.lowercase(Locale.ROOT) }.orEmpty()
+                    val hay = "${e.searchableText} $catName $accName $targetAccName $stName $fnName $invName $worthLabel $refundToken $tripName $placeSearchTokens $peopleSearchTokens"
+                    val matchesText = tokens.isNotEmpty() && tokens.all { hay.contains(it) }
+
+                    val matchesAmt = if (amtQuery != null) {
+                        matchesAmount(e.amountMinor, amtQuery) ||
+                            matchesAmount(e.baseAmountMinor, amtQuery) ||
+                            (e.type == EntryType.EXPENSE && e.splitRecoverableMinor > 0L && matchesAmount(e.personalExpenseMinor, amtQuery)) ||
+                            item.items.any { li -> matchesAmount(li.amountMinor, amtQuery) } ||
+                            item.splits.any { sp -> matchesAmount(sp.amountMinor, amtQuery) }
+                    } else false
+
+                    if (!matchesAmt && !matchesText) return@filter false
+                }
+                true
+            }
+
+            var grossSpentAll = 0L
+            var refundsAll = 0L
+            var netInAll = 0L
+            val byDay = LinkedHashMap<Long, MutableList<EntryWithItems>>()
+            for (ew in filteredList) {
+                val e = ew.entry
+                val isRef = com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById)
+                when {
+                    e.type == EntryType.EXPENSE -> grossSpentAll += e.personalExpenseMinor
+                    isRef -> refundsAll += e.baseAmountMinor
+                    e.type == EntryType.INCOME -> netInAll += e.baseAmountMinor
+                }
+                byDay.getOrPut(e.epochDay) { ArrayList() }.add(ew)
+            }
+            val dayGroups = byDay.entries
+                .sortedByDescending { it.key }
+                .map { (dayEpoch, dayItems) ->
+                    var dGross = 0L
+                    var dRef = 0L
+                    var dInc = 0L
+                    for (ew in dayItems) {
+                        val e = ew.entry
+                        val isRef = com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(e, accountsById)
+                        when {
+                            e.type == EntryType.EXPENSE -> dGross += e.personalExpenseMinor
+                            isRef -> dRef += e.baseAmountMinor
+                            e.type == EntryType.INCOME -> dInc += e.baseAmountMinor
+                        }
+                    }
+                    DayLedgerGroup(
+                        epochDay = dayEpoch,
+                        items = dayItems,
+                        dayIncome = dInc,
+                        daySpend = (dGross - dRef).coerceAtLeast(0L),
+                        dayRefundSurplus = (dRef - dGross).coerceAtLeast(0L),
+                    )
+                }
+
+            LedgerDerivedState(
+                distinctPlaces = distinctPlaces,
+                distinctPeople = distinctPeople,
+                dayActivity = dayActivityMap,
+                filtered = filteredList,
+                dayGroups = dayGroups,
+                filterNetIn = netInAll,
+                filterNetRefundSurplus = (refundsAll - grossSpentAll).coerceAtLeast(0L),
+                filterNetSpent = (grossSpentAll - refundsAll).coerceAtLeast(0L),
+            )
         }
     }
 
-    val groupedByDay = remember(filtered) {
-        filtered.groupBy { it.entry.epochDay }.toList().sortedByDescending { it.first }
-    }
+    val distinctPlaces = derived.distinctPlaces
+    val distinctPeople = derived.distinctPeople
+    val dayActivity = derived.dayActivity
+    val filtered = derived.filtered
+    val dayGroups = derived.dayGroups
     val hasAnyStarred = remember(entries) { entries.any { it.entry.pinned } }
     val hasAnyReceipts = remember(entries) { entries.any { !it.entry.attachmentPath.isNullOrBlank() } }
     val hasActiveLedgerFilter = filterByDateMode != 0 ||
@@ -616,15 +685,10 @@ fun LedgerScreen(
             onlyWithReceipt || selectedAccountFilter != null || selectedPlaceFilter != null ||
             selectedPersonFilter != null || selectedTimelineFilter != null || selectedTypeFilter != LedgerTypeFilter.ALL
         if (hasActiveFilters) {
-            item(key = "filter_summary") {
-                val grossSpent = filtered.filter { it.entry.type == EntryType.EXPENSE }.sumOf { it.entry.personalExpenseMinor }
-                val refundsSum = filtered.filter { com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(it.entry, accountsById) }.sumOf { it.entry.baseAmountMinor }
-                val netSpent = (grossSpent - refundsSum).coerceAtLeast(0L)
-                val netRefundSurplus = (refundsSum - grossSpent).coerceAtLeast(0L)
-                val netIn = filtered.filter {
-                    it.entry.type == EntryType.INCOME &&
-                        !com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(it.entry, accountsById)
-                }.sumOf { it.entry.baseAmountMinor }
+            item(key = "filter_summary", contentType = "filter_summary") {
+                val netSpent = derived.filterNetSpent
+                val netRefundSurplus = derived.filterNetRefundSurplus
+                val netIn = derived.filterNetIn
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -684,16 +748,13 @@ fun LedgerScreen(
         }
 
         // Chronological Date-Grouped Ledger
-        groupedByDay.forEach { (dayEpoch, dayItems) ->
-            val dayGrossSpend = dayItems.filter { it.entry.type == EntryType.EXPENSE }.sumOf { it.entry.personalExpenseMinor }
-            val dayRefunds = dayItems.filter { com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(it.entry, accountsById) }.sumOf { it.entry.baseAmountMinor }
-            val daySpend = (dayGrossSpend - dayRefunds).coerceAtLeast(0L)
-            val dayRefundSurplus = (dayRefunds - dayGrossSpend).coerceAtLeast(0L)
-            val dayIncome = dayItems.filter {
-                it.entry.type == EntryType.INCOME &&
-                    !com.lokesh.tally.util.IndianSmsEngine.isNonIncomeRefundOrCardCredit(it.entry, accountsById)
-            }.sumOf { it.entry.baseAmountMinor }
-            item(key = "hdr_$dayEpoch") {
+        dayGroups.forEach { group ->
+            val dayEpoch = group.epochDay
+            val dayItems = group.items
+            val daySpend = group.daySpend
+            val dayRefundSurplus = group.dayRefundSurplus
+            val dayIncome = group.dayIncome
+            item(key = "hdr_$dayEpoch", contentType = "day_header") {
                 SectionHeader(
                     title = Dates.formatDayLabel(dayEpoch),
                     count = dayItems.size,
@@ -726,7 +787,7 @@ fun LedgerScreen(
                     } else null
                 )
             }
-            items(dayItems, key = { "led_${it.entry.id}" }) { item ->
+            items(dayItems, key = { "led_${it.entry.id}" }, contentType = { "entry" }) { item ->
                 SwipeableEntryCard(
                     item = item,
                     accountsById = accountsById,
@@ -746,8 +807,8 @@ fun LedgerScreen(
             }
         }
 
-        if (groupedByDay.isEmpty()) {
-            item(key = "empty_ledger") {
+        if (dayGroups.isEmpty()) {
+            item(key = "empty_ledger", contentType = "empty") {
                 if (entries.isEmpty()) {
                     EmptyState(
                         emoji = "📒",
