@@ -552,6 +552,19 @@ data class EntryWithItems(
     val splits: List<EntrySplit> = emptyList(),
 )
 
+data class EntryBalanceProjection(
+    val id: Long,
+    val type: String,
+    val baseAmountMinor: Long,
+    val accountId: Long?,
+    val targetAccountId: Long?,
+    val virtualFundId: Long?,
+    val investmentId: Long?,
+    val personId: Long?,
+    val splitRecoverableMinor: Long,
+    val emiLoanId: Long?,
+)
+
 data class SplitAllocationStep(
     val fundId: Long,
     val percent: Int,

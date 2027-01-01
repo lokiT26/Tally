@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
 import com.lokesh.tally.data.TallyRepository
+import com.lokesh.tally.util.IndianFinancialSenders
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,6 +27,12 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
             ?.takeIf { it.isNotEmpty() }
             ?: return
 
+        // Pre-filter senders before goAsync() / Room init so personal SMS never wake SQLite/DataStore
+        val allowedGroups = messages
+            .groupBy { it.displayOriginatingAddress ?: it.originatingAddress.orEmpty() }
+            .filterKeys { sender -> sender.isNotBlank() && IndianFinancialSenders.analyze(sender).allowed }
+        if (allowedGroups.isEmpty()) return
+
         val pendingResult = goAsync()
         val appContext = context.applicationContext
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -34,10 +41,7 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
                 val s = repo.settings.current()
                 if (!s.smsTrackingEnabled || s.smsEnabledAnchorMillis <= 0L) return@launch
 
-                // Group multi-part SMS segments by sender
-                val grouped = messages.groupBy { it.displayOriginatingAddress ?: it.originatingAddress.orEmpty() }
-                for ((sender, parts) in grouped) {
-                    if (sender.isBlank()) continue
+                for ((sender, parts) in allowedGroups) {
                     val fullBody = parts.joinToString("") { it.displayMessageBody ?: it.messageBody.orEmpty() }.trim()
                     if (fullBody.isBlank()) continue
                     val ts = parts.maxOfOrNull { it.timestampMillis }?.takeIf { it > 0L }

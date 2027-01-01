@@ -15,17 +15,21 @@ import com.lokesh.tally.util.ReceiptStorage
 import com.lokesh.tally.util.TimelineCalculator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.PushbackInputStream
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -541,33 +545,90 @@ class TallyRepository private constructor(val appContext: Context) {
                 rawBody = "${existing.rawBody}\n---\n${incoming.rawBody}",
             )
         }
+
+        internal const val MAX_RESTORE_JSON_BYTES = 50 * 1024 * 1024
+        internal const val MAX_RESTORE_RECEIPT_FILE_BYTES = 25 * 1024 * 1024
+        internal const val MAX_RESTORE_TOTAL_RECEIPT_BYTES = 512L * 1024L * 1024L
+
+        internal fun peekIsZipArchive(inputStream: InputStream): Pair<Boolean, PushbackInputStream> {
+            val pb = PushbackInputStream(BufferedInputStream(inputStream), 4)
+            val header = ByteArray(4)
+            var total = 0
+            while (total < 4) {
+                val r = pb.read(header, total, 4 - total)
+                if (r <= 0) break
+                total += r
+            }
+            if (total > 0) pb.unread(header, 0, total)
+            val isZip = total >= 4 && header[0] == 'P'.code.toByte() && header[1] == 'K'.code.toByte()
+            return isZip to pb
+        }
+
+        internal fun filterRestoredAccountBalanceAdjustedDays(
+            raw: String?,
+            validAccountIds: Set<Long>,
+        ): Map<Long, Long> {
+            if (raw.isNullOrBlank() || validAccountIds.isEmpty()) return emptyMap()
+            return SettingsStore.parseAccountBalanceAdjustedDays(raw).filterKeys { it in validAccountIds }
+        }
+
+        internal fun sanitizeZipReceiptFileName(entryName: String): String? {
+            val safe = File(entryName).name.trim()
+            return if (
+                safe.isNotEmpty() &&
+                safe != "." &&
+                safe != ".." &&
+                !safe.contains('/') &&
+                !safe.contains('\\')
+            ) safe else null
+        }
+
+        internal fun readLimitedUtf8(stream: InputStream, maxBytes: Int): String {
+            val baos = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val r = stream.read(buf)
+                if (r <= 0) break
+                total += r
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("Backup JSON exceeds safe size limit")
+                }
+                baos.write(buf, 0, r)
+            }
+            return baos.toString(Charsets.UTF_8.name())
+        }
     }
 
     // ---------- Initialization & Seeding ----------
 
+    private suspend fun seedDefaultCurrenciesAndCategoriesIfEmptyInternal() {
+        if (dao.getAllCurrencies().isEmpty()) {
+            dao.upsertCurrencies(
+                CurrencySpec.presets.map {
+                    CurrencyProfile(
+                        code = it.code,
+                        name = it.name,
+                        symbol = it.symbol,
+                        minorDigits = it.minorDigits,
+                        groupingStyle = it.grouping.name,
+                        symbolPrefix = it.symbolPrefix,
+                        rateToBaseMicros = 1_000_000L,
+                    )
+                }
+            )
+        }
+        if (dao.getAllCategories().isEmpty()) {
+            seedDefaultCategoriesAndStreamsInternal()
+        }
+    }
+
     suspend fun ensureDefaultCurrenciesAndMasterData() = withContext(Dispatchers.IO) {
+        val lastScanned = settings.current().smsLastScannedMillis
         db.withTransaction {
-            if (dao.getAllCurrencies().isEmpty()) {
-                dao.upsertCurrencies(
-                    CurrencySpec.presets.map {
-                        CurrencyProfile(
-                            code = it.code,
-                            name = it.name,
-                            symbol = it.symbol,
-                            minorDigits = it.minorDigits,
-                            groupingStyle = it.grouping.name,
-                            symbolPrefix = it.symbolPrefix,
-                            rateToBaseMicros = 1_000_000L,
-                        )
-                    }
-                )
-            }
-            if (dao.getAllCategories().isEmpty()) {
-                seedDefaultCategoriesAndStreamsInternal()
-            }
+            seedDefaultCurrenciesAndCategoriesIfEmptyInternal()
             dao.closeExpiredActiveTimelines(Dates.todayEpochDay())
             dao.pruneOldImportBatches(System.currentTimeMillis() - 7L * 24L * 3600_000L)
-            val lastScanned = settings.current().smsLastScannedMillis
             if (lastScanned > 0L) {
                 // INVARIANT: Only prune CONFIRMED/DISMISSED tombstones older than 90 days behind smsLastScannedMillis;
                 // never delete PENDING items or tombstones inside the recent SMS scan window.
@@ -617,7 +678,7 @@ class TallyRepository private constructor(val appContext: Context) {
         var createdBankId: Long? = null
         var createdCashId: Long? = null
         db.withTransaction {
-            ensureDefaultCurrenciesAndMasterData()
+            seedDefaultCurrenciesAndCategoriesIfEmptyInternal()
             dao.upsertCurrency(
                 CurrencyProfile(
                     code = currencySpec.code,
@@ -704,7 +765,7 @@ class TallyRepository private constructor(val appContext: Context) {
     suspend fun seedRealisticSampleData(userName: String = "") = withContext(Dispatchers.IO) {
         var primaryBankId = 1L
         db.withTransaction {
-            ensureDefaultCurrenciesAndMasterData()
+            seedDefaultCurrenciesAndCategoriesIfEmptyInternal()
             val today = Dates.todayEpochDay()
             val cats = dao.getAllCategories()
             val streams = dao.getAllIncomeStreams()
@@ -1088,7 +1149,7 @@ class TallyRepository private constructor(val appContext: Context) {
         val investments = dao.getAllInvestments()
         val people = dao.getAllPeople()
         val emiLoans = dao.getAllEmiLoans()
-        val entries = dao.getAllEntriesChronological()
+        val entries = dao.getAllEntryBalanceProjections()
         val splitsByEntry = dao.getAllEntrySplits().groupBy { it.entryId }
 
         val accMap = accounts.associateBy { it.id }
@@ -1273,10 +1334,17 @@ class TallyRepository private constructor(val appContext: Context) {
         val dbFile = appContext.getDatabasePath(TallyDatabase.DB_NAME)
         val walFile = File(dbFile.path + "-wal")
         val dbBytes = (if (dbFile.exists()) dbFile.length() else 0L) + (if (walFile.exists()) walFile.length() else 0L)
-        val schemaVersion = db.openHelper.readableDatabase.version
+        val sqliteDb = db.openHelper.readableDatabase
+        val quickCheckOk = sqliteDb.query("PRAGMA quick_check(1)").use { c ->
+            c.moveToFirst() && c.getString(0).equals("ok", ignoreCase = true)
+        }
+        val fkCheckOk = sqliteDb.query("PRAGMA foreign_key_check").use { c ->
+            !c.moveToFirst()
+        }
+        val schemaVersion = sqliteDb.version
 
         DatabaseHealthReport(
-            verifiedOk = true,
+            verifiedOk = quickCheckOk && fkCheckOk,
             entryCount = entryCount,
             lineItemCount = lineItemCount,
             accountCount = accCount,
@@ -1338,10 +1406,12 @@ class TallyRepository private constructor(val appContext: Context) {
         if (!EntryDraftValidator.isCommittedEntryStructurallyValid(prepared)) {
             return@withContext -1L
         }
+        var prevEntry: LedgerEntry? = null
         val savedEntryId = db.withTransaction {
             val id = if (prepared.id == 0L) {
                 dao.insertEntry(prepared)
             } else {
+                prevEntry = dao.getEntryById(prepared.id)
                 dao.updateEntry(prepared)
                 prepared.id
             }
@@ -1364,8 +1434,10 @@ class TallyRepository private constructor(val appContext: Context) {
             reconcileAllBalancesInternal()
             id
         }
-        prepared.accountId?.let { settings.removeStatementCreatedAccountId(it) }
-        prepared.targetAccountId?.let { settings.removeStatementCreatedAccountId(it) }
+        val newAccountIds = setOfNotNull(prepared.accountId, prepared.targetAccountId)
+        settings.removeStatementCreatedAccountIds(newAccountIds)
+        val affectedIds = newAccountIds + setOfNotNull(prevEntry?.accountId, prevEntry?.targetAccountId)
+        TallyReminders.rescheduleCardAlertsIfAffected(appContext, this@TallyRepository, affectedIds)
         savedEntryId
     }
 
@@ -1384,6 +1456,11 @@ class TallyRepository private constructor(val appContext: Context) {
         if (deleteReceiptFile && !entry.attachmentPath.isNullOrBlank()) {
             ReceiptStorage.deleteIfUnused(appContext, entry.attachmentPath)
         }
+        TallyReminders.rescheduleCardAlertsIfAffected(
+            appContext,
+            this@TallyRepository,
+            setOfNotNull(entry.accountId, entry.targetAccountId),
+        )
         deletedLinkedAllocations
     }
 
@@ -1410,6 +1487,11 @@ class TallyRepository private constructor(val appContext: Context) {
             }
             reconcileAllBalancesInternal()
         }
+        TallyReminders.rescheduleCardAlertsIfAffected(
+            appContext,
+            this@TallyRepository,
+            setOfNotNull(item.entry.accountId, item.entry.targetAccountId),
+        )
     }
 
     // ---------- Accounts, Credit Cards, Virtual Funds, Investments, People & EMIs ----------
@@ -1443,16 +1525,17 @@ class TallyRepository private constructor(val appContext: Context) {
             // User explicitly edited/saved this account in Vaults — graduate from orphan auto-cleanup!
             settings.removeStatementCreatedAccountId(id)
         }
-        TallyReminders.rescheduleAll(appContext, this@TallyRepository)
+        if (account.kind == AccountKind.CREDIT_CARD) {
+            TallyReminders.rescheduleCardAlertsIfAffected(appContext, this@TallyRepository, setOf(id))
+        }
         id
     }
 
     suspend fun archiveAccount(account: Account) = withContext(Dispatchers.IO) {
-        db.withTransaction {
-            dao.updateAccount(account.copy(archived = true))
-            reconcileAllBalancesInternal()
+        dao.updateAccount(account.copy(archived = true))
+        if (account.kind == AccountKind.CREDIT_CARD) {
+            TallyReminders.cancelCardAlert(appContext, account.id)
         }
-        TallyReminders.rescheduleAll(appContext, this@TallyRepository)
     }
 
     suspend fun removeAccountSmart(account: Account): VaultRemovalResult = withContext(Dispatchers.IO) {
@@ -1461,13 +1544,10 @@ class TallyRepository private constructor(val appContext: Context) {
         var keptHistory = false
         var fallbackLiquidId: Long? = null
         db.withTransaction {
-            val allEntries = dao.getAllEntriesChronological()
-            val allRules = dao.getAllRecurringRules()
-            val allLoans = dao.getAllEmiLoans()
             val hasRefs = draftReferenced ||
-                allEntries.any { it.accountId == account.id || it.targetAccountId == account.id } ||
-                allRules.any { it.accountId == account.id || it.targetAccountId == account.id } ||
-                allLoans.any { it.linkedCardAccountId == account.id }
+                dao.hasEntriesForAccount(account.id) ||
+                dao.hasRecurringRulesForAccount(account.id) ||
+                dao.hasEmiLoansForAccount(account.id)
             if (hasRefs) {
                 dao.updateAccount(account.copy(archived = true))
                 keptHistory = true
@@ -1480,7 +1560,6 @@ class TallyRepository private constructor(val appContext: Context) {
                     .firstOrNull { !it.archived && AccountKind.isLiquid(it.kind) && it.id != account.id }
                     ?.id
             }
-            reconcileAllBalancesInternal()
         }
         if (!keptHistory) {
             settings.removeStatementCreatedAccountId(account.id)
@@ -1488,7 +1567,9 @@ class TallyRepository private constructor(val appContext: Context) {
         if (curSettings.defaultAccountId == account.id) {
             settings.setDefaultAccountId(fallbackLiquidId)
         }
-        TallyReminders.rescheduleAll(appContext, this@TallyRepository)
+        if (account.kind == AccountKind.CREDIT_CARD) {
+            TallyReminders.cancelCardAlert(appContext, account.id)
+        }
         VaultRemovalResult(keptHistory = keptHistory)
     }
 
@@ -1498,7 +1579,9 @@ class TallyRepository private constructor(val appContext: Context) {
             if (wasArchived) dao.updateAccount(restored) else dao.insertAccount(restored)
             reconcileAllBalancesInternal()
         }
-        TallyReminders.rescheduleAll(appContext, this@TallyRepository)
+        if (account.kind == AccountKind.CREDIT_CARD) {
+            TallyReminders.rescheduleCardAlertsIfAffected(appContext, this@TallyRepository, setOf(account.id))
+        }
     }
 
     suspend fun payCreditCardBill(
@@ -1543,10 +1626,9 @@ class TallyRepository private constructor(val appContext: Context) {
 
     suspend fun removeVirtualFundSmart(fund: VirtualFund): VaultRemovalResult = withContext(Dispatchers.IO) {
         val keptHistory = db.withTransaction {
-            val hasRefs = dao.getAllEntriesChronological().any { it.virtualFundId == fund.id } ||
-                dao.getAllRecurringRules().any { it.virtualFundId == fund.id }
+            val hasRefs = dao.hasEntriesForVirtualFund(fund.id) ||
+                dao.hasRecurringRulesForVirtualFund(fund.id)
             if (hasRefs) dao.updateVirtualFund(fund.copy(archived = true)) else dao.deleteVirtualFund(fund)
-            reconcileAllBalancesInternal()
             hasRefs
         }
         VaultRemovalResult(keptHistory = keptHistory)
@@ -1646,10 +1728,9 @@ class TallyRepository private constructor(val appContext: Context) {
 
     suspend fun removeInvestmentSmart(inv: Investment): VaultRemovalResult = withContext(Dispatchers.IO) {
         val keptHistory = db.withTransaction {
-            val hasRefs = dao.getAllEntriesChronological().any { it.investmentId == inv.id } ||
-                dao.getAllRecurringRules().any { it.investmentId == inv.id }
+            val hasRefs = dao.hasEntriesForInvestment(inv.id) ||
+                dao.hasRecurringRulesForInvestment(inv.id)
             if (hasRefs) dao.updateInvestment(inv.copy(archived = true)) else dao.deleteInvestment(inv)
-            reconcileAllBalancesInternal()
             hasRefs
         }
         VaultRemovalResult(keptHistory = keptHistory)
@@ -1664,13 +1745,15 @@ class TallyRepository private constructor(val appContext: Context) {
     }
 
     suspend fun saveCategory(category: Category): Long = withContext(Dispatchers.IO) {
-        val clean = category.copy(isSample = false)
-        if (clean.id == 0L) {
-            val nextOrder = (dao.getAllCategories().maxOfOrNull { it.sortOrder } ?: -1) + 1
-            dao.insertCategory(clean.copy(sortOrder = nextOrder))
-        } else {
-            dao.updateCategory(clean)
-            clean.id
+        db.withTransaction {
+            val clean = category.copy(isSample = false)
+            if (clean.id == 0L) {
+                val nextOrder = (dao.getAllCategories().maxOfOrNull { it.sortOrder } ?: -1) + 1
+                dao.insertCategory(clean.copy(sortOrder = nextOrder))
+            } else {
+                dao.updateCategory(clean)
+                clean.id
+            }
         }
     }
 
@@ -1687,13 +1770,15 @@ class TallyRepository private constructor(val appContext: Context) {
     }
 
     suspend fun saveIncomeStream(stream: IncomeStream): Long = withContext(Dispatchers.IO) {
-        val clean = stream.copy(isSample = false)
-        if (clean.id == 0L) {
-            val nextOrder = (dao.getAllIncomeStreams().maxOfOrNull { it.sortOrder } ?: -1) + 1
-            dao.insertIncomeStream(clean.copy(sortOrder = nextOrder))
-        } else {
-            dao.updateIncomeStream(clean)
-            clean.id
+        db.withTransaction {
+            val clean = stream.copy(isSample = false)
+            if (clean.id == 0L) {
+                val nextOrder = (dao.getAllIncomeStreams().maxOfOrNull { it.sortOrder } ?: -1) + 1
+                dao.insertIncomeStream(clean.copy(sortOrder = nextOrder))
+            } else {
+                dao.updateIncomeStream(clean)
+                clean.id
+            }
         }
     }
 
@@ -1727,10 +1812,9 @@ class TallyRepository private constructor(val appContext: Context) {
 
     suspend fun removePersonSmart(person: Person): VaultRemovalResult = withContext(Dispatchers.IO) {
         val keptHistory = db.withTransaction {
-            val hasRefs = dao.getAllEntriesChronological().any { it.personId == person.id } ||
-                dao.getAllEntrySplits().any { it.personId == person.id }
+            val hasRefs = dao.hasEntriesForPerson(person.id) ||
+                dao.hasSplitsForPerson(person.id)
             if (hasRefs) dao.updatePerson(person.copy(archived = true)) else dao.deletePerson(person)
-            reconcileAllBalancesInternal()
             hasRefs
         }
         VaultRemovalResult(keptHistory = keptHistory)
@@ -1746,8 +1830,10 @@ class TallyRepository private constructor(val appContext: Context) {
 
     suspend fun findOrCreatePersonByName(name: String): Long = withContext(Dispatchers.IO) {
         val trimmed = name.trim()
-        val existing = dao.getAllPeople().firstOrNull { !it.archived && it.name.equals(trimmed, ignoreCase = true) }
-        existing?.id ?: dao.insertPerson(Person(name = trimmed, emoji = "🤝", colorIndex = 3))
+        db.withTransaction {
+            val existing = dao.getAllPeople().firstOrNull { !it.archived && it.name.equals(trimmed, ignoreCase = true) }
+            existing?.id ?: dao.insertPerson(Person(name = trimmed, emoji = "🤝", colorIndex = 3))
+        }
     }
 
     suspend fun recordPersonSettlement(
@@ -1803,7 +1889,7 @@ class TallyRepository private constructor(val appContext: Context) {
 
     suspend fun removeEmiLoanWithUndoInfo(loan: EmiLoan): VaultRemovalResult = withContext(Dispatchers.IO) {
         val linkedIds = db.withTransaction {
-            val ids = dao.getAllEntriesChronological().filter { it.emiLoanId == loan.id }.map { it.id }
+            val ids = dao.getEntryIdsForEmiLoan(loan.id)
             dao.deleteEmiLoan(loan)
             reconcileAllBalancesInternal()
             ids
@@ -1816,10 +1902,9 @@ class TallyRepository private constructor(val appContext: Context) {
         db.withTransaction {
             val restoredId = dao.insertEmiLoan(loan)
             if (linkedEntryIds.isNotEmpty()) {
-                val idSet = linkedEntryIds.toSet()
-                dao.getAllEntriesChronological()
-                    .filter { it.id in idSet }
-                    .forEach { e -> dao.updateEntry(e.copy(emiLoanId = restoredId)) }
+                linkedEntryIds.distinct().chunked(400).forEach { chunk ->
+                    dao.assignEmiLoanToEntries(restoredId, chunk)
+                }
             }
             reconcileAllBalancesInternal()
         }
@@ -1879,27 +1964,36 @@ class TallyRepository private constructor(val appContext: Context) {
     }
 
     suspend fun dismissRecurringRuleCycle(ruleId: Long) = withContext(Dispatchers.IO) {
-        val rule = dao.getRecurringRule(ruleId) ?: return@withContext
-        val nextDay = computeNextReminderEpochDay(rule.nextEpochDay, rule.frequency, Dates.todayEpochDay())
-        val updated = rule.copy(nextEpochDay = nextDay)
-        dao.updateRecurringRule(updated)
+        val updated = db.withTransaction {
+            val rule = dao.getRecurringRule(ruleId) ?: return@withTransaction null
+            val nextDay = computeNextReminderEpochDay(rule.nextEpochDay, rule.frequency, Dates.todayEpochDay())
+            rule.copy(nextEpochDay = nextDay).also { dao.updateRecurringRule(it) }
+        } ?: return@withContext
+        TallyReminders.cancelRuleNotification(appContext, ruleId)
         if (updated.active) {
-            TallyReminders.scheduleRule(appContext, updated.id, nextDay, updated.reminderMinutes ?: 540)
+            TallyReminders.scheduleRule(appContext, updated.id, updated.nextEpochDay, updated.reminderMinutes ?: 540)
         }
     }
 
     suspend fun advanceOverdueRecurringRules(todayEpochDay: Long = Dates.todayEpochDay()) = withContext(Dispatchers.IO) {
         val minVisible = todayEpochDay - 2L
-        for (rule in dao.getActiveRecurringRules()) {
-            if (rule.nextEpochDay < minVisible) {
-                var next = rule.nextEpochDay
-                while (next < minVisible) {
-                    next = Dates.nextRecurringDay(next, rule.frequency)
+        val updatedRules = db.withTransaction {
+            val changed = mutableListOf<RecurringRule>()
+            for (rule in dao.getActiveRecurringRules()) {
+                if (rule.nextEpochDay < minVisible) {
+                    var next = rule.nextEpochDay
+                    while (next < minVisible) {
+                        next = Dates.nextRecurringDay(next, rule.frequency)
+                    }
+                    val updated = rule.copy(nextEpochDay = next)
+                    dao.updateRecurringRule(updated)
+                    changed.add(updated)
                 }
-                val updated = rule.copy(nextEpochDay = next)
-                dao.updateRecurringRule(updated)
-                TallyReminders.scheduleRule(appContext, updated.id, next, updated.reminderMinutes ?: 540)
             }
+            changed
+        }
+        for (updated in updatedRules) {
+            TallyReminders.scheduleRule(appContext, updated.id, updated.nextEpochDay, updated.reminderMinutes ?: 540)
         }
     }
 
@@ -1934,15 +2028,14 @@ class TallyRepository private constructor(val appContext: Context) {
         db.withTransaction {
             // INVARIANT: Must deleteEntriesByImportBatch BEFORE deleteImportBatch because
             // LedgerEntry.importBatchId has ForeignKey(..., onDelete = ForeignKey.SET_NULL).
-            val batchIncomes = dao.getAllEntriesChronological()
-                .filter { it.importBatchId == batch.id && it.type == EntryType.INCOME }
-            batchIncomes.forEach { inc ->
-                dao.deleteLinkedFundAllocations(splitSourceRef(inc.id))
+            val batchIncomeIds = dao.getIncomeEntryIdsForImportBatch(batch.id)
+            batchIncomeIds.forEach { incomeId ->
+                dao.deleteLinkedFundAllocations(splitSourceRef(incomeId))
             }
             dao.deleteEntriesByImportBatch(batch.id)
             dao.deleteImportBatch(batch)
             if (restorePendingSmsIds.isNotEmpty()) {
-                dao.updatePendingSmsStatusByIds(restorePendingSmsIds, PendingSmsStatus.PENDING)
+                updatePendingSmsStatusInChunks(restorePendingSmsIds, PendingSmsStatus.PENDING)
             }
             if (revertOpeningAdjustments.isNotEmpty()) {
                 val accountsById = dao.getAllAccounts().associateBy { it.id }
@@ -2006,9 +2099,8 @@ class TallyRepository private constructor(val appContext: Context) {
                 }
             }
             if (detachEntryIds.isNotEmpty()) {
-                val keepSet = dao.getAllEntriesChronological()
-                    .filter { it.timelineId == id && it.id !in detachEntryIds.toSet() }
-                    .map { it.id }
+                val detachSet = detachEntryIds.toSet()
+                val keepSet = dao.getEntryIdsForTimeline(id).filter { it !in detachSet }
                 dao.clearTimelineFromEntries(id)
                 keepSet.chunked(400).forEach { chunk ->
                     dao.assignTimelineToEntries(id, chunk)
@@ -2048,8 +2140,8 @@ class TallyRepository private constructor(val appContext: Context) {
     }
 
     private suspend fun pruneUnreferencedReceiptFilesInternal(minAgeMillis: Long = 0L) {
-        val referenced = dao.getAllEntriesChronological()
-            .mapNotNull { it.attachmentPath?.takeIf { p -> p.isNotBlank() }?.let { p -> File(p).name } }
+        val referenced = dao.getDistinctAttachmentPaths()
+            .map { p -> File(p).name }
             .toSet()
         val now = System.currentTimeMillis()
         ReceiptStorage.receiptsDir(appContext).listFiles()?.forEach { f ->
@@ -2059,8 +2151,43 @@ class TallyRepository private constructor(val appContext: Context) {
         }
     }
 
-    suspend fun exportBackupJsonString(): String = withContext(Dispatchers.IO) {
-        val s = settings.current()
+    private data class BackupSnapshot(
+        val currencies: List<CurrencyProfile>,
+        val accounts: List<Account>,
+        val virtualFunds: List<VirtualFund>,
+        val investments: List<Investment>,
+        val incomeStreams: List<IncomeStream>,
+        val categories: List<Category>,
+        val people: List<Person>,
+        val emiLoans: List<EmiLoan>,
+        val entries: List<LedgerEntry>,
+        val lineItems: List<EntryLineItem>,
+        val entrySplits: List<EntrySplit>,
+        val timelines: List<TimelineEvent>,
+        val recurringRules: List<RecurringRule>,
+        val pendingSmsItems: List<PendingSmsItem>,
+    )
+
+    private suspend fun captureBackupSnapshot(): BackupSnapshot = db.withTransaction {
+        BackupSnapshot(
+            currencies = dao.getAllCurrencies(),
+            accounts = dao.getAllAccounts(),
+            virtualFunds = dao.getAllVirtualFunds(),
+            investments = dao.getAllInvestments(),
+            incomeStreams = dao.getAllIncomeStreams(),
+            categories = dao.getAllCategories(),
+            people = dao.getAllPeople(),
+            emiLoans = dao.getAllEmiLoans(),
+            entries = dao.getAllEntriesChronological(),
+            lineItems = dao.getAllLineItems(),
+            entrySplits = dao.getAllEntrySplits(),
+            timelines = dao.getAllTimelines(),
+            recurringRules = dao.getAllRecurringRules(),
+            pendingSmsItems = dao.getAllPendingSmsItems(),
+        )
+    }
+
+    private fun buildBackupJsonString(s: AppSettings, snap: BackupSnapshot): String {
         val root = JSONObject()
         root.put("schemaVersion", 2)
         root.put("app", "Tally")
@@ -2099,10 +2226,11 @@ class TallyRepository private constructor(val appContext: Context) {
                 .put("smsEnabledAnchorMillis", s.smsEnabledAnchorMillis)
                 .put("smsLastScannedMillis", s.smsLastScannedMillis)
                 .put("smsMutedSenders", JSONArray(s.smsMutedSenders.sorted()))
+                .put("accountBalanceAdjustedDays", SettingsStore.formatAccountBalanceAdjustedDays(s.accountBalanceAdjustedDays))
         )
 
         root.put("currencies", JSONArray().apply {
-            dao.getAllCurrencies().forEach { c ->
+            snap.currencies.forEach { c ->
                 put(
                     JSONObject()
                         .put("code", c.code).put("name", c.name).put("symbol", c.symbol)
@@ -2113,7 +2241,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("accounts", JSONArray().apply {
-            dao.getAllAccounts().forEach { a ->
+            snap.accounts.forEach { a ->
                 put(
                     JSONObject()
                         .put("id", a.id).put("name", a.name).put("kind", a.kind)
@@ -2133,7 +2261,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("virtualFunds", JSONArray().apply {
-            dao.getAllVirtualFunds().forEach { f ->
+            snap.virtualFunds.forEach { f ->
                 put(
                     JSONObject()
                         .put("id", f.id).put("name", f.name).put("fundType", f.fundType)
@@ -2151,7 +2279,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("investments", JSONArray().apply {
-            dao.getAllInvestments().forEach { i ->
+            snap.investments.forEach { i ->
                 put(
                     JSONObject()
                         .put("id", i.id).put("name", i.name).put("assetClass", i.assetClass)
@@ -2166,7 +2294,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("incomeStreams", JSONArray().apply {
-            dao.getAllIncomeStreams().forEach { st ->
+            snap.incomeStreams.forEach { st ->
                 put(
                     JSONObject()
                         .put("id", st.id).put("name", st.name).put("emoji", st.emoji)
@@ -2179,7 +2307,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("categories", JSONArray().apply {
-            dao.getAllCategories().forEach { c ->
+            snap.categories.forEach { c ->
                 put(
                     JSONObject()
                         .put("id", c.id).put("name", c.name).put("emoji", c.emoji)
@@ -2192,7 +2320,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("people", JSONArray().apply {
-            dao.getAllPeople().forEach { p ->
+            snap.people.forEach { p ->
                 put(
                     JSONObject()
                         .put("id", p.id).put("name", p.name).put("emoji", p.emoji)
@@ -2207,7 +2335,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("emiLoans", JSONArray().apply {
-            dao.getAllEmiLoans().forEach { l ->
+            snap.emiLoans.forEach { l ->
                 put(
                     JSONObject()
                         .put("id", l.id).put("title", l.title).put("kind", l.kind)
@@ -2231,7 +2359,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("entries", JSONArray().apply {
-            dao.getAllEntriesChronological().forEach { e ->
+            snap.entries.forEach { e ->
                 put(
                     JSONObject()
                         .put("id", e.id).put("type", e.type)
@@ -2255,7 +2383,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("lineItems", JSONArray().apply {
-            dao.getAllLineItems().forEach { li ->
+            snap.lineItems.forEach { li ->
                 put(
                     JSONObject()
                         .put("id", li.id).put("entryId", li.entryId)
@@ -2266,7 +2394,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("entrySplits", JSONArray().apply {
-            dao.getAllEntrySplits().forEach { sp ->
+            snap.entrySplits.forEach { sp ->
                 put(
                     JSONObject()
                         .put("id", sp.id).put("entryId", sp.entryId)
@@ -2276,7 +2404,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("timelineEvents", JSONArray().apply {
-            dao.getAllTimelines().forEach { t ->
+            snap.timelines.forEach { t ->
                 put(
                     JSONObject()
                         .put("id", t.id).put("name", t.name)
@@ -2291,7 +2419,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("recurringRules", JSONArray().apply {
-            dao.getAllRecurringRules().forEach { r ->
+            snap.recurringRules.forEach { r ->
                 put(
                     JSONObject()
                         .put("id", r.id).put("title", r.title).put("entryType", r.entryType)
@@ -2308,7 +2436,7 @@ class TallyRepository private constructor(val appContext: Context) {
         })
 
         root.put("pendingSmsItems", JSONArray().apply {
-            dao.getAllPendingSmsItems().forEach { p ->
+            snap.pendingSmsItems.forEach { p ->
                 put(
                     JSONObject()
                         .put("id", p.id)
@@ -2343,7 +2471,21 @@ class TallyRepository private constructor(val appContext: Context) {
             }
         })
 
-        root.toString(2)
+        return root.toString(2)
+    }
+
+    suspend fun exportBackupJsonString(): String = withContext(Dispatchers.IO) {
+        val s = settings.current()
+        val snap = captureBackupSnapshot()
+        buildBackupJsonString(s, snap)
+    }
+
+    suspend fun exportBackupJsonToStream(outputStream: OutputStream) = withContext(Dispatchers.IO) {
+        val bytes = exportBackupJsonString().toByteArray(Charsets.UTF_8)
+        BufferedOutputStream(outputStream).use { bos ->
+            bos.write(bytes)
+            bos.flush()
+        }
     }
 
     suspend fun importBackupJsonString(
@@ -2611,6 +2753,8 @@ class TallyRepository private constructor(val appContext: Context) {
                 }
             }
 
+            val entriesToInsert = mutableListOf<LedgerEntry>()
+            val lineItemsToInsert = mutableListOf<EntryLineItem>()
             root.optJSONArray("entries")?.let { arr ->
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
@@ -2645,10 +2789,16 @@ class TallyRepository private constructor(val appContext: Context) {
                         attachmentPath = if (o.isNull("attachmentPath")) null else o.optString("attachmentPath").takeIf { it.isNotBlank() },
                         createdAt = o.optLong("createdAt", System.currentTimeMillis()),
                     )
-                    dao.insertEntry(e.copy(searchableText = buildSearchableText(e, items)))
-                    if (items.isNotEmpty()) dao.insertLineItems(items)
+                    entriesToInsert.add(e.copy(searchableText = buildSearchableText(e, items)))
+                    if (items.isNotEmpty()) lineItemsToInsert.addAll(items)
                     validEntryIds.add(eid)
                 }
+            }
+            if (entriesToInsert.isNotEmpty()) {
+                entriesToInsert.chunked(500).forEach { dao.insertEntries(it) }
+            }
+            if (lineItemsToInsert.isNotEmpty()) {
+                lineItemsToInsert.chunked(500).forEach { dao.insertLineItems(it) }
             }
 
             val splitRows = root.optJSONArray("entrySplits")
@@ -2669,7 +2819,9 @@ class TallyRepository private constructor(val appContext: Context) {
                         )
                     }
                 }
-                if (list.isNotEmpty()) dao.insertEntrySplits(list)
+                if (list.isNotEmpty()) {
+                    list.chunked(500).forEach { dao.insertEntrySplits(it) }
+                }
             }
 
             root.optJSONArray("recurringRules")?.let { arr ->
@@ -2699,10 +2851,11 @@ class TallyRepository private constructor(val appContext: Context) {
                 }
             }
 
+            val pendingToInsert = mutableListOf<PendingSmsItem>()
             root.optJSONArray("pendingSmsItems")?.let { arr ->
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
-                    dao.insertPendingSmsIgnore(
+                    pendingToInsert.add(
                         PendingSmsItem(
                             id = o.optLong("id", 0L),
                             externalKey = o.getString("externalKey"),
@@ -2736,8 +2889,11 @@ class TallyRepository private constructor(val appContext: Context) {
                     )
                 }
             }
+            if (pendingToInsert.isNotEmpty()) {
+                pendingToInsert.chunked(500).forEach { dao.insertPendingSmsAll(it) }
+            }
 
-            ensureDefaultCurrenciesAndMasterData()
+            seedDefaultCurrenciesAndCategoriesIfEmptyInternal()
             reconcileAllBalancesInternal()
         }
 
@@ -2745,17 +2901,17 @@ class TallyRepository private constructor(val appContext: Context) {
             pruneUnreferencedReceiptFilesInternal(minAgeMillis = 0L)
         }
         com.lokesh.tally.util.StatementDraftStorage.clearAllDrafts(appContext)
-        settings.clearAccountBalanceAdjustedDays()
 
-        root.optJSONObject("settings")?.let { sObj ->
+        val settingsObj = root.optJSONObject("settings")
+        if (settingsObj != null) {
             val defaults = AppSettings()
-            val grouping = if (sObj.optString("groupingStyle") == "INTERNATIONAL") {
+            val grouping = if (settingsObj.optString("groupingStyle") == "INTERNATIONAL") {
                 com.lokesh.tally.util.GroupingStyle.INTERNATIONAL
             } else {
                 com.lokesh.tally.util.GroupingStyle.INDIAN
             }
             val mutedSenders = buildSet {
-                sObj.optJSONArray("smsMutedSenders")?.let { arr ->
+                settingsObj.optJSONArray("smsMutedSenders")?.let { arr ->
                     for (i in 0 until arr.length()) {
                         val v = arr.optString(i).trim().uppercase()
                         if (v.isNotEmpty()) add(v)
@@ -2766,54 +2922,67 @@ class TallyRepository private constructor(val appContext: Context) {
                 appContext,
                 android.Manifest.permission.READ_SMS
             ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-            val anchorMillis = sObj.optLong("smsEnabledAnchorMillis", defaults.smsEnabledAnchorMillis)
-            val restoreSmsEnabled = sObj.optBoolean("smsTrackingEnabled", false) && hasSmsPerm && anchorMillis > 0L
+            val anchorMillis = settingsObj.optLong("smsEnabledAnchorMillis", defaults.smsEnabledAnchorMillis)
+            val restoreSmsEnabled = settingsObj.optBoolean("smsTrackingEnabled", false) && hasSmsPerm && anchorMillis > 0L
+            val restoredAdjustedDays = filterRestoredAccountBalanceAdjustedDays(
+                settingsObj.optString("accountBalanceAdjustedDays", ""),
+                validAccountIds,
+            )
 
             settings.restoreFromBackup(
-                userName = sObj.optString("userName", defaults.userName),
-                themeMode = sObj.optInt("themeMode", defaults.themeMode),
-                amoled = sObj.optBoolean("amoled", defaults.amoled),
-                accentIndex = sObj.optInt("accentIndex", defaults.accentIndex),
-                haptics = sObj.optBoolean("haptics", defaults.haptics),
-                blurOnStartup = sObj.optBoolean("blurOnStartup", defaults.blurOnStartup),
+                userName = settingsObj.optString("userName", defaults.userName),
+                themeMode = settingsObj.optInt("themeMode", defaults.themeMode),
+                amoled = settingsObj.optBoolean("amoled", defaults.amoled),
+                accentIndex = settingsObj.optInt("accentIndex", defaults.accentIndex),
+                haptics = settingsObj.optBoolean("haptics", defaults.haptics),
+                blurOnStartup = settingsObj.optBoolean("blurOnStartup", defaults.blurOnStartup),
                 currencySpec = CurrencySpec(
-                    code = sObj.optString("currencyCode", defaults.currencyCode),
-                    name = sObj.optString("currencyCode", defaults.currencyCode),
-                    symbol = sObj.optString("currencySymbol", defaults.currencySymbol),
-                    minorDigits = sObj.optInt("minorDigits", defaults.minorDigits),
+                    code = settingsObj.optString("currencyCode", defaults.currencyCode),
+                    name = settingsObj.optString("currencyCode", defaults.currencyCode),
+                    symbol = settingsObj.optString("currencySymbol", defaults.currencySymbol),
+                    minorDigits = settingsObj.optInt("minorDigits", defaults.minorDigits),
                     grouping = grouping,
-                    symbolPrefix = sObj.optBoolean("symbolPrefix", defaults.symbolPrefix),
+                    symbolPrefix = settingsObj.optBoolean("symbolPrefix", defaults.symbolPrefix),
                 ),
-                monthlySpendCapMinor = sObj.optLong("monthlySpendCapMinor", defaults.monthlySpendCapMinor),
-                useMonthlySpendCap = sObj.optBoolean("useMonthlySpendCap", defaults.useMonthlySpendCap),
-                defaultAccountId = sObj.optValidId("defaultAccountId", validAccountIds),
-                lastExpenseAccountId = sObj.optValidId("lastExpenseAccountId", validAccountIds),
-                lastIncomeAccountId = sObj.optValidId("lastIncomeAccountId", validAccountIds),
-                hourlyWorthAuto = sObj.optBoolean("hourlyWorthAuto", defaults.hourlyWorthAuto),
-                hourlyWorthWorkHoursPerMonth = sObj.optInt("hourlyWorthWorkHoursPerMonth", defaults.hourlyWorthWorkHoursPerMonth),
-                hourlyWorthCustomMinor = sObj.optLong("hourlyWorthCustomMinor", defaults.hourlyWorthCustomMinor),
-                pulseShowTodaySpend = sObj.optBoolean("pulseShowTodaySpend", defaults.pulseShowTodaySpend),
-                pulseShowBudgetBar = sObj.optBoolean("pulseShowBudgetBar", defaults.pulseShowBudgetBar),
-                pulseShowHourlyWorth = sObj.optBoolean("pulseShowHourlyWorth", defaults.pulseShowHourlyWorth),
-                pulseShowTodayHours = sObj.optBoolean("pulseShowTodayHours", defaults.pulseShowTodayHours),
-                pulseShowUnallocated = sObj.optBoolean("pulseShowUnallocated", defaults.pulseShowUnallocated),
-                pulseShowSavingsRate = sObj.optBoolean("pulseShowSavingsRate", defaults.pulseShowSavingsRate),
-                pulseShowZeroSpendDays = sObj.optBoolean("pulseShowZeroSpendDays", defaults.pulseShowZeroSpendDays),
+                monthlySpendCapMinor = settingsObj.optLong("monthlySpendCapMinor", defaults.monthlySpendCapMinor),
+                useMonthlySpendCap = settingsObj.optBoolean("useMonthlySpendCap", defaults.useMonthlySpendCap),
+                defaultAccountId = settingsObj.optValidId("defaultAccountId", validAccountIds),
+                lastExpenseAccountId = settingsObj.optValidId("lastExpenseAccountId", validAccountIds),
+                lastIncomeAccountId = settingsObj.optValidId("lastIncomeAccountId", validAccountIds),
+                hourlyWorthAuto = settingsObj.optBoolean("hourlyWorthAuto", defaults.hourlyWorthAuto),
+                hourlyWorthWorkHoursPerMonth = settingsObj.optInt("hourlyWorthWorkHoursPerMonth", defaults.hourlyWorthWorkHoursPerMonth),
+                hourlyWorthCustomMinor = settingsObj.optLong("hourlyWorthCustomMinor", defaults.hourlyWorthCustomMinor),
+                pulseShowTodaySpend = settingsObj.optBoolean("pulseShowTodaySpend", defaults.pulseShowTodaySpend),
+                pulseShowBudgetBar = settingsObj.optBoolean("pulseShowBudgetBar", defaults.pulseShowBudgetBar),
+                pulseShowHourlyWorth = settingsObj.optBoolean("pulseShowHourlyWorth", defaults.pulseShowHourlyWorth),
+                pulseShowTodayHours = settingsObj.optBoolean("pulseShowTodayHours", defaults.pulseShowTodayHours),
+                pulseShowUnallocated = settingsObj.optBoolean("pulseShowUnallocated", defaults.pulseShowUnallocated),
+                pulseShowSavingsRate = settingsObj.optBoolean("pulseShowSavingsRate", defaults.pulseShowSavingsRate),
+                pulseShowZeroSpendDays = settingsObj.optBoolean("pulseShowZeroSpendDays", defaults.pulseShowZeroSpendDays),
                 smsTrackingEnabled = restoreSmsEnabled,
                 smsEnabledAnchorMillis = anchorMillis,
-                smsLastScannedMillis = sObj.optLong("smsLastScannedMillis", defaults.smsLastScannedMillis),
+                smsLastScannedMillis = settingsObj.optLong("smsLastScannedMillis", defaults.smsLastScannedMillis),
                 smsMutedSenders = mutedSenders,
+                accountBalanceAdjustedDays = restoredAdjustedDays,
             )
+        } else {
+            settings.clearAccountBalanceAdjustedDays()
+        }
+        val restoredLastScanned = settings.current().smsLastScannedMillis
+        if (restoredLastScanned > 0L) {
+            dao.pruneOldPendingSmsTombstones(restoredLastScanned - 90L * 24L * 3600_000L)
         }
         TallyReminders.rescheduleAll(appContext, this@TallyRepository)
     }
 
     suspend fun exportZipBundle(outputStream: OutputStream) = withContext(Dispatchers.IO) {
-        val jsonBytes = exportBackupJsonString().toByteArray(Charsets.UTF_8)
-        val referencedNames = dao.getAllEntriesChronological()
+        val s = settings.current()
+        val snap = captureBackupSnapshot()
+        val jsonBytes = buildBackupJsonString(s, snap).toByteArray(Charsets.UTF_8)
+        val referencedNames = snap.entries
             .mapNotNull { it.attachmentPath?.takeIf { p -> p.isNotBlank() }?.let { p -> File(p).name } }
             .toSet()
-        ZipOutputStream(outputStream).use { zos ->
+        ZipOutputStream(BufferedOutputStream(outputStream)).use { zos ->
             zos.putNextEntry(ZipEntry("tally_backup.json"))
             zos.write(jsonBytes)
             zos.closeEntry()
@@ -2836,27 +3005,34 @@ class TallyRepository private constructor(val appContext: Context) {
     }
 
     suspend fun importZipBundleOrJson(inputStream: InputStream) = withContext(Dispatchers.IO) {
-        val allBytes = inputStream.readBytes()
-        if (allBytes.size >= 4 && allBytes[0] == 'P'.code.toByte() && allBytes[1] == 'K'.code.toByte()) {
+        val (isZip, pbStream) = peekIsZipArchive(inputStream)
+        if (isZip) {
             var jsonPayload: String? = null
+            var totalReceiptBytes = 0L
             val tmpDir = File(appContext.cacheDir, "restore_receipts_tmp_${System.currentTimeMillis()}").apply { mkdirs() }
             try {
-                ZipInputStream(allBytes.inputStream()).use { zis ->
+                ZipInputStream(pbStream).use { zis ->
                     var entry = zis.nextEntry
                     val buf = ByteArray(8192)
                     while (entry != null) {
                         if (!entry.isDirectory) {
                             if (entry.name.endsWith("tally_backup.json") || entry.name.endsWith(".json")) {
-                                val baos = ByteArrayOutputStream()
-                                var r: Int
-                                while (zis.read(buf).also { r = it } > 0) baos.write(buf, 0, r)
-                                jsonPayload = baos.toString(Charsets.UTF_8.name())
+                                jsonPayload = readLimitedUtf8(zis, MAX_RESTORE_JSON_BYTES)
                             } else if (entry.name.startsWith("receipts/")) {
-                                val safeName = File(entry.name).name
-                                if (safeName.isNotBlank()) {
+                                val safeName = sanitizeZipReceiptFileName(entry.name)
+                                if (safeName != null) {
+                                    var entryBytes = 0L
                                     FileOutputStream(File(tmpDir, safeName)).use { fos ->
-                                        var r: Int
-                                        while (zis.read(buf).also { r = it } > 0) fos.write(buf, 0, r)
+                                        while (true) {
+                                            val r = zis.read(buf)
+                                            if (r <= 0) break
+                                            entryBytes += r
+                                            totalReceiptBytes += r
+                                            if (entryBytes > MAX_RESTORE_RECEIPT_FILE_BYTES || totalReceiptBytes > MAX_RESTORE_TOTAL_RECEIPT_BYTES) {
+                                                throw IllegalArgumentException("Backup receipts exceed safe size limit")
+                                            }
+                                            fos.write(buf, 0, r)
+                                        }
                                     }
                                 }
                             }
@@ -2878,21 +3054,27 @@ class TallyRepository private constructor(val appContext: Context) {
                 tmpDir.deleteRecursively()
             }
         } else {
-            importBackupJsonString(allBytes.toString(Charsets.UTF_8), pruneOrphanReceipts = true)
+            val jsonText = readLimitedUtf8(pbStream, MAX_RESTORE_JSON_BYTES)
+            importBackupJsonString(jsonText, pruneOrphanReceipts = true)
         }
     }
 
     suspend fun exportLedgerCsvString(): String = withContext(Dispatchers.IO) {
         val spec = settings.current().currencySpec
-        val accMap = dao.getAllAccounts().associateBy { it.id }
-        val catMap = dao.getAllCategories().associateBy { it.id }
-        val streamMap = dao.getAllIncomeStreams().associateBy { it.id }
-        val fundMap = dao.getAllVirtualFunds().associateBy { it.id }
-        val invMap = dao.getAllInvestments().associateBy { it.id }
-        val personMap = dao.getAllPeople().associateBy { it.id }
-        val timelineMap = dao.getAllTimelines().associateBy { it.id }
-        val itemsByEntry = dao.getAllLineItems().groupBy { it.entryId }
-        val splitsByEntry = dao.getAllEntrySplits().groupBy { it.entryId }
+        val (accMap, catMap, streamMap, fundMap, invMap, personMap, timelineMap, itemsByEntry, splitsByEntry, entriesNewestFirst) =
+            db.withTransaction {
+                val accs = dao.getAllAccounts().associateBy { it.id }
+                val cats = dao.getAllCategories().associateBy { it.id }
+                val streams = dao.getAllIncomeStreams().associateBy { it.id }
+                val funds = dao.getAllVirtualFunds().associateBy { it.id }
+                val invs = dao.getAllInvestments().associateBy { it.id }
+                val people = dao.getAllPeople().associateBy { it.id }
+                val timelines = dao.getAllTimelines().associateBy { it.id }
+                val items = dao.getAllLineItems().groupBy { it.entryId }
+                val splits = dao.getAllEntrySplits().groupBy { it.entryId }
+                val entries = dao.getAllEntriesChronological().asReversed()
+                CsvExportSnapshot(accs, cats, streams, funds, invs, people, timelines, items, splits, entries)
+            }
 
         fun csvEscape(v: String): String {
             val needsQuotes = v.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
@@ -2902,7 +3084,7 @@ class TallyRepository private constructor(val appContext: Context) {
         val sb = StringBuilder(4096)
         sb.append("Date,Time,Type,Title,Where_Or_Person,Amount,Currency,Account,Target_Account,Category,Income_Stream,Fund,Investment,Person_Split,Recoverable_Split,Pinned_Warranty,Worth_It,Reference_ID,Line_Items,Notes,Trip_Timeline\n")
 
-        for (e in dao.getAllEntriesChronological().asReversed()) {
+        for (e in entriesNewestFirst) {
             val rowSpec = if (e.currencyCode == spec.code) spec else CurrencySpec.byCode(e.currencyCode)
             val dateIso = java.time.LocalDate.ofEpochDay(e.epochDay).toString()
             val timeStr = e.timeMinutes?.let { Dates.formatTime(it) }.orEmpty()
@@ -2955,6 +3137,27 @@ class TallyRepository private constructor(val appContext: Context) {
         }
         sb.toString()
     }
+
+    suspend fun exportLedgerCsvToStream(outputStream: OutputStream) = withContext(Dispatchers.IO) {
+        val bytes = exportLedgerCsvString().toByteArray(Charsets.UTF_8)
+        BufferedOutputStream(outputStream).use { bos ->
+            bos.write(bytes)
+            bos.flush()
+        }
+    }
+
+    private data class CsvExportSnapshot(
+        val accMap: Map<Long, Account>,
+        val catMap: Map<Long, Category>,
+        val streamMap: Map<Long, IncomeStream>,
+        val fundMap: Map<Long, VirtualFund>,
+        val invMap: Map<Long, Investment>,
+        val personMap: Map<Long, Person>,
+        val timelineMap: Map<Long, TimelineEvent>,
+        val itemsByEntry: Map<Long, List<EntryLineItem>>,
+        val splitsByEntry: Map<Long, List<EntrySplit>>,
+        val entriesNewestFirst: List<LedgerEntry>,
+    )
 
     // ---------- Opt-In Future-Only SMS Staging & User-Confirmed Sync (Zero Silent DB Mutations) ----------
 
@@ -3577,16 +3780,23 @@ class TallyRepository private constructor(val appContext: Context) {
         dao.updatePendingSmsStatus(id, PendingSmsStatus.PENDING)
     }
 
+    private suspend fun updatePendingSmsStatusInChunks(ids: List<Long>, status: String) {
+        if (ids.isEmpty()) return
+        ids.distinct().chunked(400).forEach { chunk ->
+            dao.updatePendingSmsStatusByIds(chunk, status)
+        }
+    }
+
     suspend fun muteSmsSenderAndDismissPending(rawSender: String) = withContext(Dispatchers.IO) {
         val core = com.lokesh.tally.util.IndianSmsEngine.extractSenderCore(rawSender)
         if (core.isBlank()) return@withContext
-        settings.muteSmsSenderCore(core)
-        val pending = dao.getActivePendingSmsItems()
-        db.withTransaction {
-            for (p in pending) {
-                if (com.lokesh.tally.util.IndianSmsEngine.extractSenderCore(p.sender) == core) {
-                    dao.updatePendingSmsStatus(p.id, PendingSmsStatus.DISMISSED)
-                }
+        withContext(NonCancellable) {
+            settings.muteSmsSenderCore(core)
+            db.withTransaction {
+                val matchingIds = dao.getActivePendingSmsItems()
+                    .filter { com.lokesh.tally.util.IndianSmsEngine.extractSenderCore(it.sender) == core }
+                    .map { it.id }
+                updatePendingSmsStatusInChunks(matchingIds, PendingSmsStatus.DISMISSED)
             }
         }
     }
@@ -3628,9 +3838,9 @@ class TallyRepository private constructor(val appContext: Context) {
             entry.copy(id = id, searchableText = searchable)
         }
         if (savedEntry != null) {
-            savedEntry.accountId?.let { settings.removeStatementCreatedAccountId(it) }
-            savedEntry.targetAccountId?.let { settings.removeStatementCreatedAccountId(it) }
-            TallyReminders.rescheduleAll(appContext, this@TallyRepository)
+            val affectedIds = setOfNotNull(savedEntry.accountId, savedEntry.targetAccountId)
+            settings.removeStatementCreatedAccountIds(affectedIds)
+            TallyReminders.rescheduleCardAlertsIfAffected(appContext, this@TallyRepository, affectedIds)
         }
         savedEntry
     }
@@ -3669,8 +3879,8 @@ class TallyRepository private constructor(val appContext: Context) {
                 val searchable = buildSearchableText(entry, emptyList())
                 val id = dao.insertEntry(entry.copy(searchableText = searchable))
                 insertedEntries.add(entry.copy(id = id, searchableText = searchable))
-                dao.updatePendingSmsStatus(item.id, PendingSmsStatus.CONFIRMED)
             }
+            updatePendingSmsStatusInChunks(ready.map { it.id }, PendingSmsStatus.CONFIRMED)
             reconcileAllBalancesInternal()
             SmsBatchConfirmResult(
                 batchId = batchId,
@@ -3679,11 +3889,14 @@ class TallyRepository private constructor(val appContext: Context) {
             )
         }
         if (result != null) {
-            result.committedEntries.forEach { e ->
-                e.accountId?.let { settings.removeStatementCreatedAccountId(it) }
-                e.targetAccountId?.let { settings.removeStatementCreatedAccountId(it) }
+            val affectedIds = buildSet {
+                result.committedEntries.forEach { e ->
+                    e.accountId?.let(::add)
+                    e.targetAccountId?.let(::add)
+                }
             }
-            TallyReminders.rescheduleAll(appContext, this@TallyRepository)
+            settings.removeStatementCreatedAccountIds(affectedIds)
+            TallyReminders.rescheduleCardAlertsIfAffected(appContext, this@TallyRepository, affectedIds)
         }
         result
     }
@@ -4016,9 +4229,8 @@ class TallyRepository private constructor(val appContext: Context) {
      * zero ledger entries, zero recurring rules, zero EMI loans, zero saved statement drafts referencing them,
      * and never explicitly edited/saved in Vaults.
      */
-    private fun hasDraftReferencingAccountInternal(accountId: Long): Boolean {
-        return com.lokesh.tally.util.StatementDraftStorage.listSummaries(appContext).any { summary ->
-            val draft = com.lokesh.tally.util.StatementDraftStorage.loadDraft(appContext, summary.id) ?: return@any false
+    private suspend fun hasDraftReferencingAccountInternal(accountId: Long): Boolean {
+        return com.lokesh.tally.util.StatementDraftStorage.loadAllDrafts(appContext).any { draft ->
             draft.prepared.matchedAccountId == accountId ||
                 draft.prepared.rows.any { it.accountId == accountId || it.targetAccountId == accountId }
         }
@@ -4037,8 +4249,7 @@ class TallyRepository private constructor(val appContext: Context) {
         if (targets.isEmpty()) return@withContext emptyList()
 
         val draftReferencedAccIds = buildSet {
-            com.lokesh.tally.util.StatementDraftStorage.listSummaries(appContext).forEach { summary ->
-                val draft = com.lokesh.tally.util.StatementDraftStorage.loadDraft(appContext, summary.id) ?: return@forEach
+            com.lokesh.tally.util.StatementDraftStorage.loadAllDrafts(appContext).forEach { draft ->
                 draft.prepared.matchedAccountId?.let { add(it) }
                 draft.prepared.rows.forEach { r ->
                     r.accountId?.let { add(it) }
@@ -4165,7 +4376,7 @@ class TallyRepository private constructor(val appContext: Context) {
                 baseCurrencyCode = spec.code,
             )
             if (syncedPendingIds.isNotEmpty()) {
-                dao.updatePendingSmsStatusByIds(syncedPendingIds, PendingSmsStatus.CONFIRMED)
+                updatePendingSmsStatusInChunks(syncedPendingIds, PendingSmsStatus.CONFIRMED)
             }
 
             // Historical backfill protection: counter-shift openingBalanceMinor on every affected account
@@ -4196,12 +4407,15 @@ class TallyRepository private constructor(val appContext: Context) {
             )
         }
         if (result != null) {
-            settings.removeStatementCreatedAccountId(statementAccountId)
-            result.committedEntries.forEach { e ->
-                e.accountId?.let { settings.removeStatementCreatedAccountId(it) }
-                e.targetAccountId?.let { settings.removeStatementCreatedAccountId(it) }
+            val affectedIds = buildSet {
+                add(statementAccountId)
+                result.committedEntries.forEach { e ->
+                    e.accountId?.let(::add)
+                    e.targetAccountId?.let(::add)
+                }
             }
-            TallyReminders.rescheduleAll(appContext, this@TallyRepository)
+            settings.removeStatementCreatedAccountIds(affectedIds)
+            TallyReminders.rescheduleCardAlertsIfAffected(appContext, this@TallyRepository, affectedIds)
         }
         result
     }

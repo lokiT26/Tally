@@ -1,6 +1,7 @@
 package com.lokesh.tally.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -27,8 +28,10 @@ import com.lokesh.tally.util.StatementImportEngine
 import com.lokesh.tally.util.TimelineCalculator
 import com.lokesh.tally.util.TimelineSummary
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.YearMonth
@@ -235,6 +238,8 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     val pendingSplitPrompt = MutableStateFlow<PendingIncomeSplitPrompt?>(null)
     val statementImportState = MutableStateFlow(StatementImportUiState())
     val savedStatementDrafts = MutableStateFlow<List<SavedStatementDraftSummary>>(emptyList())
+    val backupBusyMessage = MutableStateFlow<String?>(null)
+    private val backupRestoreMutex = Mutex()
 
     init {
         refreshSavedStatementDrafts()
@@ -245,10 +250,84 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshSavedStatementDrafts() = viewModelScope.launch {
-        val list = withContext(Dispatchers.IO) {
-            StatementDraftStorage.listSummaries(getApplication())
+        savedStatementDrafts.value = StatementDraftStorage.listSummaries(getApplication())
+    }
+
+    fun exportZipBackup(uri: Uri, onComplete: (Boolean, String) -> Unit) = viewModelScope.launch {
+        if (!backupRestoreMutex.tryLock()) return@launch
+        backupBusyMessage.value = "Exporting ZIP backup…"
+        val result = try {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = getApplication<Application>().contentResolver.openOutputStream(uri)
+                        ?: error("Could not open destination file")
+                    out.use { repo.exportZipBundle(it) }
+                }
+            }
+        } finally {
+            backupBusyMessage.value = null
+            backupRestoreMutex.unlock()
         }
-        savedStatementDrafts.value = list
+        onComplete(result.isSuccess, if (result.isSuccess) "ZIP backup saved ✓" else "Export failed")
+    }
+
+    fun exportJsonBackup(uri: Uri, onComplete: (Boolean, String) -> Unit) = viewModelScope.launch {
+        if (!backupRestoreMutex.tryLock()) return@launch
+        backupBusyMessage.value = "Exporting JSON backup…"
+        val result = try {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = getApplication<Application>().contentResolver.openOutputStream(uri)
+                        ?: error("Could not open destination file")
+                    out.use { repo.exportBackupJsonToStream(it) }
+                }
+            }
+        } finally {
+            backupBusyMessage.value = null
+            backupRestoreMutex.unlock()
+        }
+        onComplete(result.isSuccess, if (result.isSuccess) "JSON backup saved ✓" else "Export failed")
+    }
+
+    fun exportLedgerCsv(uri: Uri, onComplete: (Boolean, String) -> Unit) = viewModelScope.launch {
+        if (!backupRestoreMutex.tryLock()) return@launch
+        backupBusyMessage.value = "Exporting CSV ledger…"
+        val result = try {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = getApplication<Application>().contentResolver.openOutputStream(uri)
+                        ?: error("Could not open destination file")
+                    out.use { repo.exportLedgerCsvToStream(it) }
+                }
+            }
+        } finally {
+            backupBusyMessage.value = null
+            backupRestoreMutex.unlock()
+        }
+        onComplete(result.isSuccess, if (result.isSuccess) "CSV exported ✓" else "CSV export failed")
+    }
+
+    fun restoreBackup(uri: Uri, onComplete: (Boolean, DatabaseHealthReport?, String) -> Unit) = viewModelScope.launch {
+        if (!backupRestoreMutex.tryLock()) return@launch
+        backupBusyMessage.value = "Restoring backup…"
+        val result = try {
+            withContext(Dispatchers.IO + NonCancellable) {
+                runCatching {
+                    val inp = getApplication<Application>().contentResolver.openInputStream(uri)
+                        ?: error("Could not open backup file")
+                    inp.use { repo.importZipBundleOrJson(it) }
+                    val report = repo.auditAndReconcileDatabase()
+                    savedStatementDrafts.value = StatementDraftStorage.listSummaries(getApplication())
+                    report
+                }
+            }
+        } finally {
+            backupBusyMessage.value = null
+            backupRestoreMutex.unlock()
+        }
+        result
+            .onSuccess { report -> onComplete(true, report, "Backup restored ✓") }
+            .onFailure { onComplete(false, null, "Restore failed") }
     }
 
     val metrics: StateFlow<DashboardMetrics> = combine(
@@ -1197,9 +1276,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
             keepCurrentBalances = keepCurrentBalances,
         )
         if (result != null && activeDraftId != null) {
-            withContext(Dispatchers.IO) {
-                StatementDraftStorage.deleteDraft(getApplication(), activeDraftId)
-            }
+            StatementDraftStorage.deleteDraft(getApplication(), activeDraftId)
             refreshSavedStatementDrafts()
         }
         statementImportState.value = StatementImportUiState()
@@ -1246,9 +1323,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         onError: (String) -> Unit = {},
     ) = viewModelScope.launch {
         statementImportState.value = StatementImportUiState(isLoading = true)
-        val draft = withContext(Dispatchers.IO) {
-            StatementDraftStorage.loadDraft(getApplication(), draftId)
-        }
+        val draft = StatementDraftStorage.loadDraft(getApplication(), draftId)
         if (draft == null) {
             statementImportState.value = StatementImportUiState()
             refreshSavedStatementDrafts()
@@ -1325,11 +1400,7 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
         draftId: String,
         onDeleted: (DeletedStatementDraftUndo?) -> Unit = {},
     ) = viewModelScope.launch {
-        val snapshot = withContext(Dispatchers.IO) {
-            StatementDraftStorage.loadDraft(getApplication(), draftId).also {
-                StatementDraftStorage.deleteDraft(getApplication(), draftId)
-            }
-        }
+        val snapshot = StatementDraftStorage.deleteAndReturnDraft(getApplication(), draftId)
         if (statementImportState.value.activeDraftId == draftId) {
             statementImportState.value = statementImportState.value.copy(activeDraftId = null)
         }

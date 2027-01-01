@@ -2,6 +2,8 @@ package com.lokesh.tally.util
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -39,6 +41,7 @@ object StatementDraftStorage {
     const val MAX_DRAFTS = 3
     private const val DIR_NAME = "statement_drafts"
     private const val SCHEMA_VERSION = 1
+    private val storageMutex = Mutex()
 
     fun draftsDir(context: Context): File =
         File(context.filesDir, DIR_NAME).apply { if (!exists()) mkdirs() }
@@ -48,18 +51,17 @@ object StatementDraftStorage {
         return File(draftsDir(context), "draft_$safe.json")
     }
 
-    fun listSummaries(context: Context): List<SavedStatementDraftSummary> {
+    private fun loadAllDraftsUnlocked(context: Context): List<SavedStatementDraft> {
         val dir = draftsDir(context)
         val files = dir.listFiles()?.filter { it.isFile && it.extension == "json" }.orEmpty()
         return files.mapNotNull { file ->
             runCatching {
-                val parsed = parseDraftFromJson(file.readText(Charsets.UTF_8)) ?: return@runCatching null
-                toSummary(parsed)
+                parseDraftFromJson(file.readText(Charsets.UTF_8))
             }.getOrNull()
         }.sortedByDescending { it.savedAtMillis }
     }
 
-    fun loadDraft(context: Context, draftId: String): SavedStatementDraft? {
+    private fun loadDraftUnlocked(context: Context, draftId: String): SavedStatementDraft? {
         val file = draftFile(context, draftId)
         if (!file.exists()) return null
         return runCatching {
@@ -67,49 +69,85 @@ object StatementDraftStorage {
         }.getOrNull()
     }
 
+    private fun deleteDraftUnlocked(context: Context, draftId: String): Boolean {
+        val file = draftFile(context, draftId)
+        return if (file.exists()) runCatching { file.delete() }.getOrDefault(false) else false
+    }
+
+    suspend fun loadAllDrafts(context: Context): List<SavedStatementDraft> = withContext(Dispatchers.IO) {
+        storageMutex.withLock {
+            loadAllDraftsUnlocked(context)
+        }
+    }
+
+    suspend fun listSummaries(context: Context): List<SavedStatementDraftSummary> = withContext(Dispatchers.IO) {
+        storageMutex.withLock {
+            loadAllDraftsUnlocked(context).map { toSummary(it) }
+        }
+    }
+
+    suspend fun loadDraft(context: Context, draftId: String): SavedStatementDraft? = withContext(Dispatchers.IO) {
+        storageMutex.withLock {
+            loadDraftUnlocked(context, draftId)
+        }
+    }
+
     suspend fun saveDraft(
         context: Context,
         draft: SavedStatementDraft,
         overwriteDraftId: String? = null,
     ): SaveDraftResult = withContext(Dispatchers.IO) {
-        val cleanId = draft.id.ifBlank { UUID.randomUUID().toString().replace("-", "").take(16) }
-        val normalized = draft.copy(
-            id = cleanId,
-            savedAtMillis = if (draft.savedAtMillis > 0L) draft.savedAtMillis else System.currentTimeMillis(),
-        )
-        val existing = listSummaries(context)
-        val updatingExisting = existing.any { it.id == cleanId }
-        val overwritingOther = !overwriteDraftId.isNullOrBlank() && existing.any { it.id == overwriteDraftId }
+        storageMutex.withLock {
+            val cleanId = draft.id.ifBlank { UUID.randomUUID().toString().replace("-", "").take(16) }
+            val normalized = draft.copy(
+                id = cleanId,
+                savedAtMillis = if (draft.savedAtMillis > 0L) draft.savedAtMillis else System.currentTimeMillis(),
+            )
+            val existing = loadAllDraftsUnlocked(context).map { toSummary(it) }
+            val updatingExisting = existing.any { it.id == cleanId }
+            val overwritingOther = !overwriteDraftId.isNullOrBlank() && existing.any { it.id == overwriteDraftId }
 
-        if (!updatingExisting && !overwritingOther && existing.size >= MAX_DRAFTS) {
-            return@withContext SaveDraftResult.LimitReached(existing)
-        }
+            if (!updatingExisting && !overwritingOther && existing.size >= MAX_DRAFTS) {
+                return@withLock SaveDraftResult.LimitReached(existing)
+            }
 
-        if (!overwriteDraftId.isNullOrBlank() && overwriteDraftId != cleanId) {
-            deleteDraft(context, overwriteDraftId)
-        }
+            if (!overwriteDraftId.isNullOrBlank() && overwriteDraftId != cleanId) {
+                deleteDraftUnlocked(context, overwriteDraftId)
+            }
 
-        val target = draftFile(context, cleanId)
-        val tmp = File(draftsDir(context), "${target.name}.tmp")
-        val json = serializeDraftToJson(normalized)
-        tmp.writeText(json, Charsets.UTF_8)
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            target.writeText(json, Charsets.UTF_8)
-            tmp.delete()
+            val target = draftFile(context, cleanId)
+            val tmp = File(draftsDir(context), "${target.name}.tmp")
+            val json = serializeDraftToJson(normalized)
+            tmp.writeText(json, Charsets.UTF_8)
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                target.writeText(json, Charsets.UTF_8)
+                tmp.delete()
+            }
+            SaveDraftResult.Saved(toSummary(normalized))
         }
-        SaveDraftResult.Saved(toSummary(normalized))
     }
 
-    fun deleteDraft(context: Context, draftId: String): Boolean {
-        val file = draftFile(context, draftId)
-        return if (file.exists()) runCatching { file.delete() }.getOrDefault(false) else false
+    suspend fun deleteDraft(context: Context, draftId: String): Boolean = withContext(Dispatchers.IO) {
+        storageMutex.withLock {
+            deleteDraftUnlocked(context, draftId)
+        }
     }
 
-    fun clearAllDrafts(context: Context) {
-        val dir = File(context.filesDir, DIR_NAME)
-        if (dir.exists()) {
-            dir.listFiles()?.forEach { runCatching { it.delete() } }
+    suspend fun deleteAndReturnDraft(context: Context, draftId: String): SavedStatementDraft? = withContext(Dispatchers.IO) {
+        storageMutex.withLock {
+            loadDraftUnlocked(context, draftId).also {
+                deleteDraftUnlocked(context, draftId)
+            }
+        }
+    }
+
+    suspend fun clearAllDrafts(context: Context) = withContext(Dispatchers.IO) {
+        storageMutex.withLock {
+            val dir = File(context.filesDir, DIR_NAME)
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { runCatching { it.delete() } }
+            }
         }
     }
 
@@ -204,7 +242,7 @@ object StatementDraftStorage {
 
     @Suppress("UNCHECKED_CAST")
     fun parseDraftFromJson(raw: String): SavedStatementDraft? = runCatching {
-        val root = MiniJsonParser(raw).parseValue() as? Map<String, Any?> ?: return@runCatching null
+        val root = MiniJsonParser(raw).parseRoot() as? Map<String, Any?> ?: return@runCatching null
         val id = (root["id"] as? String)?.trim().orEmpty()
         if (id.isEmpty()) return@runCatching null
         val savedAtMillis = root.optLongVal("savedAtMillis") ?: 0L
@@ -386,8 +424,17 @@ object StatementDraftStorage {
         sb.append('"')
     }
 
+    internal fun parseRawJsonForTest(raw: String): Any? = MiniJsonParser(raw).parseRoot()
+
     private class MiniJsonParser(private val src: String) {
         private var pos = 0
+
+        fun parseRoot(): Any? {
+            val value = parseValue()
+            skipWs()
+            if (pos != src.length) throw IllegalArgumentException("Unexpected trailing content")
+            return value
+        }
 
         fun parseValue(): Any? {
             skipWs()
@@ -468,7 +515,8 @@ object StatementDraftStorage {
                             'u' -> {
                                 if (pos + 4 > src.length) throw IllegalArgumentException("Short unicode escape")
                                 val hex = src.substring(pos, pos + 4)
-                                sb.append(hex.toInt(16).toChar())
+                                val code = hex.toIntOrNull(16) ?: throw IllegalArgumentException("Invalid unicode escape: $hex")
+                                sb.append(code.toChar())
                                 pos += 4
                             }
                             else -> throw IllegalArgumentException("Invalid escape: $esc")
@@ -482,22 +530,35 @@ object StatementDraftStorage {
 
         private fun parseNumber(): Number {
             val start = pos
-            if (src[pos] == '-') pos++
+            if (pos < src.length && src[pos] == '-') pos++
+            val digitStart = pos
             while (pos < src.length && src[pos].isDigit()) pos++
+            if (pos == digitStart) throw IllegalArgumentException("Invalid number")
             val isFloat = if (pos < src.length && (src[pos] == '.' || src[pos] == 'e' || src[pos] == 'E')) {
                 if (src[pos] == '.') {
                     pos++
+                    val fracStart = pos
                     while (pos < src.length && src[pos].isDigit()) pos++
+                    if (pos == fracStart) throw IllegalArgumentException("Invalid fractional number")
                 }
                 if (pos < src.length && (src[pos] == 'e' || src[pos] == 'E')) {
                     pos++
                     if (pos < src.length && (src[pos] == '+' || src[pos] == '-')) pos++
+                    val expStart = pos
                     while (pos < src.length && src[pos].isDigit()) pos++
+                    if (pos == expStart) throw IllegalArgumentException("Invalid exponent")
                 }
                 true
             } else false
             val token = src.substring(start, pos)
-            return if (isFloat) token.toDouble() else token.toLong()
+            return if (isFloat) {
+                token.toDoubleOrNull()?.takeIf { it.isFinite() }
+                    ?: throw IllegalArgumentException("Invalid number: $token")
+            } else {
+                token.toLongOrNull()
+                    ?: token.toDoubleOrNull()?.takeIf { it.isFinite() }
+                    ?: throw IllegalArgumentException("Invalid number: $token")
+            }
         }
 
         private fun expectLiteral(lit: String) {

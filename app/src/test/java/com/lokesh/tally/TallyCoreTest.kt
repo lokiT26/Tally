@@ -3829,4 +3829,219 @@ class TallyCoreTest {
         assertEquals("2 hrs", HourlyWorth.formatSpendInHours(1_000_00L, 500_00L))
         assertEquals("1.4 hrs", HourlyWorth.formatSpendInHours(700_00L, 500_00L))
     }
+
+    @Test
+    fun phase3_sqliteProjectionBatchAndReminderReliability_allPass() {
+        val zone = java.time.ZoneId.of("Asia/Kolkata")
+        val today = LocalDate.of(2026, 12, 20).toEpochDay()
+        val at0830 = java.time.LocalDateTime.of(2026, 12, 20, 8, 30).atZone(zone).toInstant().toEpochMilli()
+        val at0930 = java.time.LocalDateTime.of(2026, 12, 20, 9, 30).atZone(zone).toInstant().toEpochMilli()
+        val at1005 = java.time.LocalDateTime.of(2026, 12, 20, 10, 5).atZone(zone).toInstant().toEpochMilli()
+        val at1100 = java.time.LocalDateTime.of(2026, 12, 20, 11, 0).atZone(zone).toInstant().toEpochMilli()
+
+        // 1. Credit card due alert scheduling (never silently drop post-10:00 AM unpaid alerts)
+        assertNull(
+            com.lokesh.tally.reminder.TallyReminders.computeCardAlertEpochDay(
+                nextDueEpochDay = today + 1L,
+                owedMinor = 0L,
+                todayEpochDay = today,
+                nowMillis = at0930,
+                zoneId = zone,
+            )
+        )
+        assertEquals(
+            today + 3L,
+            com.lokesh.tally.reminder.TallyReminders.computeCardAlertEpochDay(
+                nextDueEpochDay = today + 5L,
+                owedMinor = 15_000_00L,
+                todayEpochDay = today,
+                nowMillis = at1005,
+                zoneId = zone,
+            )
+        )
+        assertEquals(
+            today,
+            com.lokesh.tally.reminder.TallyReminders.computeCardAlertEpochDay(
+                nextDueEpochDay = today + 1L,
+                owedMinor = 15_000_00L,
+                todayEpochDay = today,
+                nowMillis = at0930,
+                zoneId = zone,
+            )
+        )
+        assertEquals(
+            today + 1L,
+            com.lokesh.tally.reminder.TallyReminders.computeCardAlertEpochDay(
+                nextDueEpochDay = today + 1L,
+                owedMinor = 15_000_00L,
+                todayEpochDay = today,
+                nowMillis = at1005,
+                zoneId = zone,
+            )
+        )
+        assertEquals(
+            today + 1L,
+            com.lokesh.tally.reminder.TallyReminders.computeCardAlertEpochDay(
+                nextDueEpochDay = today - 3L,
+                owedMinor = 15_000_00L,
+                todayEpochDay = today,
+                nowMillis = at1005,
+                zoneId = zone,
+            )
+        )
+
+        // 2. Recurring rule alarm follow-up within the 2-day unpaid window (no silent death)
+        assertEquals(
+            today + 4L,
+            com.lokesh.tally.reminder.TallyReminders.computeRuleAlarmEpochDay(
+                ruleNextEpochDay = today + 4L,
+                minutesFromMidnight = 540,
+                todayEpochDay = today,
+                nowMillis = at1100,
+                zoneId = zone,
+            )
+        )
+        assertEquals(
+            today,
+            com.lokesh.tally.reminder.TallyReminders.computeRuleAlarmEpochDay(
+                ruleNextEpochDay = today,
+                minutesFromMidnight = 540,
+                todayEpochDay = today,
+                nowMillis = at0830,
+                zoneId = zone,
+            )
+        )
+        assertEquals(
+            today + 1L,
+            com.lokesh.tally.reminder.TallyReminders.computeRuleAlarmEpochDay(
+                ruleNextEpochDay = today,
+                minutesFromMidnight = 540,
+                todayEpochDay = today,
+                nowMillis = at1100,
+                zoneId = zone,
+            )
+        )
+        assertEquals(
+            today,
+            com.lokesh.tally.reminder.TallyReminders.computeRuleAlarmEpochDay(
+                ruleNextEpochDay = today - 1L,
+                minutesFromMidnight = 540,
+                todayEpochDay = today,
+                nowMillis = at0830,
+                zoneId = zone,
+            )
+        )
+        assertEquals(
+            today + 1L,
+            com.lokesh.tally.reminder.TallyReminders.computeRuleAlarmEpochDay(
+                ruleNextEpochDay = today - 1L,
+                minutesFromMidnight = 540,
+                todayEpochDay = today,
+                nowMillis = at1100,
+                zoneId = zone,
+            )
+        )
+        assertNull(
+            com.lokesh.tally.reminder.TallyReminders.computeRuleAlarmEpochDay(
+                ruleNextEpochDay = today - 3L,
+                minutesFromMidnight = 540,
+                todayEpochDay = today,
+                nowMillis = at1100,
+                zoneId = zone,
+            )
+        )
+
+        // 3. SmsBroadcastReceiver pre-filter gate skips personal, promo, and merchant senders
+        assertFalse(IndianFinancialSenders.analyze("+919876543210").allowed)
+        assertFalse(IndianFinancialSenders.analyze("VM-HDFCBK-P").allowed)
+        assertFalse(IndianFinancialSenders.analyze("VM-SWIGGY-S").allowed)
+        assertTrue(IndianFinancialSenders.analyze("VM-HDFCBK-T").allowed)
+        assertTrue(IndianFinancialSenders.analyze("AD-SBIBNK-S").allowed)
+
+        // 4. EntryBalanceProjection carries all 10 deterministic replay columns
+        val proj = EntryBalanceProjection(
+            id = 1L, type = EntryType.EXPENSE, baseAmountMinor = 250_00L,
+            accountId = 10L, targetAccountId = null, virtualFundId = 20L,
+            investmentId = null, personId = 30L, splitRecoverableMinor = 100_00L, emiLoanId = null,
+        )
+        assertEquals(250_00L, proj.baseAmountMinor)
+        assertEquals(100_00L, proj.splitRecoverableMinor)
+    }
+
+    @Test
+    fun phase4_streamingBackupAdjustedDaysAndMiniJsonHardening_allPass() {
+        // 1. PushbackInputStream ZIP vs JSON detection preserves all bytes cleanly
+        val zipBytes = java.io.ByteArrayOutputStream().apply {
+            java.util.zip.ZipOutputStream(this).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("tally_backup.json"))
+                zos.write("""{"schemaVersion":2}""".toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        val (isZipTrue, zipPb) = TallyRepository.peekIsZipArchive(zipBytes.inputStream())
+        assertTrue(isZipTrue)
+        java.util.zip.ZipInputStream(zipPb).use { zis ->
+            val entry = zis.nextEntry
+            assertNotNull(entry)
+            assertEquals("tally_backup.json", entry!!.name)
+            assertEquals("""{"schemaVersion":2}""", TallyRepository.readLimitedUtf8(zis, 1024))
+        }
+
+        val jsonText = """{"schemaVersion":2,"app":"Tally"}"""
+        val (isZipFalse, jsonPb) = TallyRepository.peekIsZipArchive(jsonText.toByteArray(Charsets.UTF_8).inputStream())
+        assertFalse(isZipFalse)
+        assertEquals(jsonText, TallyRepository.readLimitedUtf8(jsonPb, 1024))
+
+        val (emptyIsZip, emptyPb) = TallyRepository.peekIsZipArchive(ByteArray(0).inputStream())
+        assertFalse(emptyIsZip)
+        assertEquals("", TallyRepository.readLimitedUtf8(emptyPb, 1024))
+
+        val (shortPkIsZip, shortPkPb) = TallyRepository.peekIsZipArchive("PK".toByteArray(Charsets.UTF_8).inputStream())
+        assertFalse(shortPkIsZip)
+        assertEquals("PK", TallyRepository.readLimitedUtf8(shortPkPb, 1024))
+
+        // 2. Zip-slip filename sanitization
+        assertEquals("abc.webp", TallyRepository.sanitizeZipReceiptFileName("receipts/abc.webp"))
+        assertEquals("evil.webp", TallyRepository.sanitizeZipReceiptFileName("../../evil.webp"))
+        assertNull(TallyRepository.sanitizeZipReceiptFileName(""))
+        assertNull(TallyRepository.sanitizeZipReceiptFileName("."))
+        assertNull(TallyRepository.sanitizeZipReceiptFileName(".."))
+
+        // 3. accountBalanceAdjustedDays round-trip serialization + validAccountIds filtering
+        val rawAdjusted = SettingsStore.formatAccountBalanceAdjustedDays(
+            mapOf(1L to 20100L, 2L to 20105L, 99L to 20110L)
+        )
+        assertEquals(
+            mapOf(1L to 20100L, 2L to 20105L),
+            TallyRepository.filterRestoredAccountBalanceAdjustedDays(rawAdjusted, setOf(1L, 2L)),
+        )
+        assertEquals(
+            emptyMap<Long, Long>(),
+            TallyRepository.filterRestoredAccountBalanceAdjustedDays(rawAdjusted, emptySet()),
+        )
+
+        // 4. MiniJsonParser hardening: rejects trailing garbage, malformed numbers, bad unicode escapes
+        val badInputs = listOf(
+            """{"a":1} trailing""",
+            "-",
+            "1.",
+            "1e+",
+            "12abc",
+            """{"s":"\uZZZZ"}""",
+        )
+        for (bad in badInputs) {
+            assertTrue(
+                "Expected MiniJsonParser to reject: $bad",
+                runCatching { com.lokesh.tally.util.StatementDraftStorage.parseRawJsonForTest(bad) }.isFailure,
+            )
+            assertNull(com.lokesh.tally.util.StatementDraftStorage.parseDraftFromJson(bad))
+        }
+        @Suppress("UNCHECKED_CAST")
+        val validObj = com.lokesh.tally.util.StatementDraftStorage.parseRawJsonForTest(
+            """  {"neg":-42,"f":3.5,"e":1e2}  """
+        ) as Map<String, Any?>
+        assertEquals(-42L, validObj["neg"])
+        assertEquals(3.5, validObj["f"])
+        assertEquals(100.0, validObj["e"])
+    }
 }

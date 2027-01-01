@@ -179,6 +179,64 @@ interface TallyDao {
     @Query("SELECT * FROM ledger_entries ORDER BY epochDay ASC, id ASC")
     suspend fun getAllEntriesChronological(): List<LedgerEntry>
 
+    @Query(
+        "SELECT id, type, baseAmountMinor, accountId, targetAccountId, virtualFundId, " +
+            "investmentId, personId, splitRecoverableMinor, emiLoanId " +
+            "FROM ledger_entries ORDER BY epochDay ASC, id ASC"
+    )
+    suspend fun getAllEntryBalanceProjections(): List<EntryBalanceProjection>
+
+    @Query("SELECT * FROM ledger_entries WHERE id = :id LIMIT 1")
+    suspend fun getEntryById(id: Long): LedgerEntry?
+
+    @Query("SELECT * FROM ledger_entries WHERE accountId = :accountId OR targetAccountId = :accountId ORDER BY epochDay ASC, id ASC")
+    suspend fun getEntriesForAccount(accountId: Long): List<LedgerEntry>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM ledger_entries WHERE accountId = :accountId OR targetAccountId = :accountId)")
+    suspend fun hasEntriesForAccount(accountId: Long): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM recurring_rules WHERE accountId = :accountId OR targetAccountId = :accountId)")
+    suspend fun hasRecurringRulesForAccount(accountId: Long): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM emi_loans WHERE linkedCardAccountId = :accountId)")
+    suspend fun hasEmiLoansForAccount(accountId: Long): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM ledger_entries WHERE virtualFundId = :fundId)")
+    suspend fun hasEntriesForVirtualFund(fundId: Long): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM recurring_rules WHERE virtualFundId = :fundId)")
+    suspend fun hasRecurringRulesForVirtualFund(fundId: Long): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM ledger_entries WHERE investmentId = :investmentId)")
+    suspend fun hasEntriesForInvestment(investmentId: Long): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM recurring_rules WHERE investmentId = :investmentId)")
+    suspend fun hasRecurringRulesForInvestment(investmentId: Long): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM ledger_entries WHERE personId = :personId)")
+    suspend fun hasEntriesForPerson(personId: Long): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM entry_splits WHERE personId = :personId)")
+    suspend fun hasSplitsForPerson(personId: Long): Boolean
+
+    @Query("SELECT id FROM ledger_entries WHERE emiLoanId = :emiLoanId")
+    suspend fun getEntryIdsForEmiLoan(emiLoanId: Long): List<Long>
+
+    @Query("UPDATE ledger_entries SET emiLoanId = :emiLoanId WHERE id IN (:entryIds)")
+    suspend fun assignEmiLoanToEntries(emiLoanId: Long, entryIds: List<Long>)
+
+    @Query("SELECT id FROM ledger_entries WHERE importBatchId = :batchId AND type = 'INCOME'")
+    suspend fun getIncomeEntryIdsForImportBatch(batchId: Long): List<Long>
+
+    @Query("SELECT DISTINCT attachmentPath FROM ledger_entries WHERE attachmentPath IS NOT NULL AND attachmentPath != ''")
+    suspend fun getDistinctAttachmentPaths(): List<String>
+
+    @Query("SELECT id FROM ledger_entries WHERE timelineId = :timelineId")
+    suspend fun getEntryIdsForTimeline(timelineId: Long): List<Long>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertEntries(entries: List<LedgerEntry>)
+
     @Query("SELECT * FROM entry_line_items ORDER BY entryId ASC, sortOrder ASC")
     suspend fun getAllLineItems(): List<EntryLineItem>
 
@@ -284,11 +342,14 @@ interface TallyDao {
     @Query("SELECT * FROM pending_sms_items WHERE referenceId = :ref AND referenceId != ''")
     suspend fun findPendingSmsByReferenceId(ref: String): List<PendingSmsItem>
 
-    @Query("SELECT * FROM pending_sms_items WHERE smsTimestampMillis BETWEEN :minMillis AND :maxMillis")
+    @Query("SELECT * FROM pending_sms_items WHERE status = 'PENDING' AND smsTimestampMillis BETWEEN :minMillis AND :maxMillis")
     suspend fun findPendingSmsInWindow(minMillis: Long, maxMillis: Long): List<PendingSmsItem>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertPendingSmsIgnore(item: PendingSmsItem): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertPendingSmsAll(items: List<PendingSmsItem>)
 
     @Update
     suspend fun updatePendingSms(item: PendingSmsItem)

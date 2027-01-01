@@ -276,13 +276,20 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    suspend fun removeStatementCreatedAccountId(accountId: Long) {
-        if (accountId <= 0L) return
+    suspend fun removeStatementCreatedAccountIds(accountIds: Set<Long>) {
+        val valid = accountIds.filter { it > 0L }.toSet()
+        if (valid.isEmpty()) return
+        if (current().statementCreatedAccountIds.none { it in valid }) return
+        val removeStrings = valid.map { it.toString() }.toSet()
         context.tallyDataStore.edit { p ->
             val cur = p[K.statementCreatedAccountIds] ?: emptySet()
-            val next = cur - accountId.toString()
+            val next = cur - removeStrings
             if (next.size != cur.size) p[K.statementCreatedAccountIds] = next
         }
+    }
+
+    suspend fun removeStatementCreatedAccountId(accountId: Long) {
+        removeStatementCreatedAccountIds(setOf(accountId))
     }
 
     suspend fun setStatementCreatedAccountIds(ids: Set<Long>) {
@@ -396,6 +403,7 @@ class SettingsStore(private val context: Context) {
         smsEnabledAnchorMillis: Long,
         smsLastScannedMillis: Long,
         smsMutedSenders: Set<String>,
+        accountBalanceAdjustedDays: Map<Long, Long> = emptyMap(),
     ) = context.tallyDataStore.edit {
         it[K.userName] = userName.trim()
         it[K.onboardingCompleted] = true
@@ -430,7 +438,7 @@ class SettingsStore(private val context: Context) {
         it[K.smsEnabledAnchorMillis] = smsEnabledAnchorMillis.coerceAtLeast(0L)
         it[K.smsLastScannedMillis] = smsLastScannedMillis.coerceAtLeast(0L)
         it[K.smsMutedSenders] = smsMutedSenders.map { s -> s.trim().uppercase() }.filter { s -> s.isNotEmpty() }.toSet()
-        it[K.accountBalanceAdjustedDays] = ""
+        it[K.accountBalanceAdjustedDays] = formatAccountBalanceAdjustedDays(accountBalanceAdjustedDays)
         it[K.statementCreatedAccountIds] = emptySet()
     }
 

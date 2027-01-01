@@ -67,6 +67,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lokesh.tally.data.*
 import com.lokesh.tally.ui.TallyViewModel
@@ -205,24 +207,18 @@ fun SettingsScreen(
     }
 
     var dbReport by remember { mutableStateOf<DatabaseHealthReport?>(null) }
+    val backupBusyMessage by vm.backupBusyMessage.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
         dbReport = vm.repo.auditAndReconcileDatabase()
     }
 
-    // SAF Backup & Export Launchers
+    // SAF Backup & Export Launchers (owned by TallyViewModel so closing Settings or rotation never cancels I/O)
     val exportZipLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                runCatching {
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        vm.repo.exportZipBundle(out)
-                    }
-                }.onSuccess { onShowMessage("ZIP backup saved ✓") }
-                    .onFailure { onShowMessage("Export failed") }
-            }
+            vm.exportZipBackup(uri) { _, msg -> onShowMessage(msg) }
         }
     }
 
@@ -230,13 +226,7 @@ fun SettingsScreen(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                runCatching {
-                    val json = vm.repo.exportBackupJsonString()
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-                }.onSuccess { onShowMessage("JSON backup saved ✓") }
-                    .onFailure { onShowMessage("Export failed") }
-            }
+            vm.exportJsonBackup(uri) { _, msg -> onShowMessage(msg) }
         }
     }
 
@@ -244,13 +234,7 @@ fun SettingsScreen(
         ActivityResultContracts.CreateDocument("text/csv")
     ) { uri ->
         if (uri != null) {
-            scope.launch {
-                runCatching {
-                    val csv = vm.repo.exportLedgerCsvString()
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(csv.toByteArray(Charsets.UTF_8)) }
-                }.onSuccess { onShowMessage("CSV exported ✓") }
-                    .onFailure { onShowMessage("CSV export failed") }
-            }
+            vm.exportLedgerCsv(uri) { _, msg -> onShowMessage(msg) }
         }
     }
 
@@ -2018,15 +2002,9 @@ fun SettingsScreen(
                 Button(
                     onClick = {
                         pendingRestoreUri = null
-                        scope.launch {
-                            runCatching {
-                                context.contentResolver.openInputStream(uri)?.use { inp ->
-                                    vm.repo.importZipBundleOrJson(inp)
-                                }
-                                dbReport = vm.repo.auditAndReconcileDatabase()
-                                vm.refreshSavedStatementDrafts()
-                            }.onSuccess { onShowMessage("Backup restored ✓") }
-                                .onFailure { onShowMessage("Restore failed") }
+                        vm.restoreBackup(uri) { ok, report, msg ->
+                            if (ok && report != null) dbReport = report
+                            onShowMessage(msg)
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Palette.danger)
@@ -2129,6 +2107,35 @@ fun SettingsScreen(
                 TextButton(onClick = { showMutedSendersDialog = false }) { Text("Done", color = t.accentStrong) }
             }
         )
+    }
+
+    backupBusyMessage?.let { busyMsg ->
+        Dialog(
+            onDismissRequest = {},
+            properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = t.card,
+                tonalElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(26.dp),
+                        strokeWidth = 2.8.dp,
+                        color = t.accentStrong,
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(busyMsg, style = MaterialTheme.typography.titleSmall, color = t.text)
+                        Text("Please wait…", style = MaterialTheme.typography.bodySmall, color = t.textMuted)
+                    }
+                }
+            }
+        }
     }
 }
 
