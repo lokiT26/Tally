@@ -1019,11 +1019,11 @@ private fun TallyRootApp(
             defaultAccountId = s.defaultAccountId,
             lastExpenseAccountId = s.lastExpenseAccountId,
             lastIncomeAccountId = s.lastIncomeAccountId,
-            onCreateCategory = { vm.repo.saveCategory(it) },
-            onCreateStream = { vm.repo.saveIncomeStream(it) },
-            onCreateAccount = { vm.repo.saveAccount(it) },
-            onCreateFund = { vm.repo.saveVirtualFund(it) },
-            onCreateInvestment = { vm.repo.saveInvestment(it) },
+            onCreateCategory = { vm.createCategoryReturningId(it) },
+            onCreateStream = { vm.createIncomeStreamReturningId(it) },
+            onCreateAccount = { vm.createAccountReturningId(it) },
+            onCreateFund = { vm.createVirtualFundReturningId(it) },
+            onCreateInvestment = { vm.createInvestmentReturningId(it) },
             onSave = { entry, items, newPerson, splitDrafts, keepOpen, isQuickRepeat ->
                 vm.saveEntryWithOptionalSplitPrompt(
                     entry = entry,
@@ -1049,11 +1049,7 @@ private fun TallyRootApp(
                         val undoSaved: () -> Unit = if (confirmedPendingId != null) {
                             { vm.undoConfirmedSmsEntry(savedId, confirmedPendingId) }
                         } else {
-                            {
-                                scope.launch {
-                                    vm.repo.dao.getEntryWithItems(savedId)?.let { vm.deleteEntry(it.entry) }
-                                }
-                            }
+                            { vm.deleteEntryById(savedId) }
                         }
                         when {
                             isQuickRepeat -> showUndoSnackbar(

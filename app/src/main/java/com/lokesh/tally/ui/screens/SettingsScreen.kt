@@ -282,7 +282,7 @@ fun SettingsScreen(
             val ledgerEntries by vm.entriesWithItems.collectAsStateWithLifecycle()
 
             LaunchedEffect(selectedWindow, maskNames, settings, ledgerEntries.size, ledgerEntries.firstOrNull()?.entry?.id) {
-                suite = vm.repo.buildAiAdvisorPromptSuite(selectedWindow, maskNames)
+                suite = vm.buildAiAdvisorPromptSuite(selectedWindow, maskNames)
             }
 
             LazyColumn(
@@ -816,7 +816,7 @@ fun SettingsScreen(
         } else if (currentSubScreen == SettingsSubScreen.OPTIONAL) {
             LaunchedEffect(Unit) {
                 if (dbReport == null) {
-                    dbReport = vm.repo.getDatabaseSummaryReadOnly()
+                    dbReport = vm.getDatabaseSummaryReadOnly()
                 }
             }
             LazyColumn(
@@ -1144,7 +1144,7 @@ fun SettingsScreen(
                             trailingValue = dbTrailing,
                             onClick = {
                                 scope.launch {
-                                    val report = vm.repo.auditAndReconcileDatabase()
+                                    val report = vm.auditAndReconcileDatabase()
                                     dbReport = report
                                     ledgerLastCheckedNote = "Verified just now"
                                     showLedgerDetailsDialog = true
@@ -1273,7 +1273,7 @@ fun SettingsScreen(
                                         .weight(1f)
                                         .clip(RoundedCornerShape(50))
                                         .background(if (active) t.card else Color.Transparent)
-                                        .clickable { scope.launch { vm.repo.settings.setThemeMode(mode) } }
+                                        .clickable { vm.setThemeMode(mode) }
                                         .padding(vertical = 8.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -1295,7 +1295,7 @@ fun SettingsScreen(
                                         .clip(CircleShape)
                                         .background(Brush.linearGradient(listOf(acc.strong, acc.partner)))
                                         .border(if (selected) 2.5.dp else 0.dp, t.text, CircleShape)
-                                        .clickable { scope.launch { vm.repo.settings.setAccentIndex(idx) } },
+                                        .clickable { vm.setAccentIndex(idx) },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (selected) Icon(Icons.Rounded.Check, null, tint = Color.White, modifier = Modifier.size(17.dp))
@@ -1308,14 +1308,14 @@ fun SettingsScreen(
                                 icon = Icons.Rounded.DarkMode,
                                 title = "Pure black (AMOLED)",
                                 checked = settings.amoled,
-                                onCheckedChange = { scope.launch { vm.repo.settings.setAmoled(it) } }
+                                onCheckedChange = { vm.setAmoled(it) }
                             )
                         }
                         SettingsCompactToggleRow(
                             icon = Icons.Rounded.Vibration,
                             title = "Tactile Haptics",
                             checked = settings.haptics,
-                            onCheckedChange = { scope.launch { vm.repo.settings.setHaptics(it) } }
+                            onCheckedChange = { vm.setHaptics(it) }
                         )
                     }
                 }
@@ -1621,7 +1621,7 @@ fun SettingsScreen(
                         title = "Privacy Blur on Launch",
                         subtitle = "Start with amounts masked until you tap the eye icon",
                         checked = settings.blurOnStartup,
-                        onCheckedChange = { scope.launch { vm.repo.settings.setBlurOnStartup(it) } }
+                        onCheckedChange = { vm.setBlurOnStartup(it) }
                     )
                     HorizontalDivider(color = t.divider)
                     Text("App Lock", style = MaterialTheme.typography.labelLarge, color = t.textMuted)
@@ -1646,7 +1646,7 @@ fun SettingsScreen(
                                         when (mode) {
                                             AppLockMode.NONE -> {
                                                 if (settings.appLockMode != AppLockMode.NONE) {
-                                                    scope.launch { vm.repo.settings.setAppLock(AppLockMode.NONE) }
+                                                    vm.setAppLock(AppLockMode.NONE)
                                                     onShowMessage("App lock off")
                                                 }
                                             }
@@ -1658,8 +1658,7 @@ fun SettingsScreen(
                                                 if (!km.isDeviceSecure) {
                                                     onShowMessage("Set a phone screen lock first")
                                                 } else {
-                                                    scope.launch {
-                                                        vm.repo.settings.setAppLock(AppLockMode.DEVICE_CREDENTIAL)
+                                                    vm.setAppLock(AppLockMode.DEVICE_CREDENTIAL) {
                                                         onShowMessage("Biometric lock enabled")
                                                     }
                                                 }
@@ -1894,7 +1893,7 @@ fun SettingsScreen(
                 TextButton(
                     onClick = {
                         scope.launch {
-                            dbReport = vm.repo.auditAndReconcileDatabase()
+                            dbReport = vm.auditAndReconcileDatabase()
                             ledgerLastCheckedNote = "Re-verified just now ✓"
                             onShowMessage("SQLite WAL re-verified ✓")
                         }
@@ -1922,7 +1921,7 @@ fun SettingsScreen(
             useCap = settings.useMonthlySpendCap,
             capMinor = settings.monthlySpendCapMinor,
             onSave = { use, minor ->
-                scope.launch { vm.repo.settings.setMonthlyCap(use, minor) }
+                vm.setMonthlyCap(use, minor)
                 showSpendCapDialog = false
             },
             onDismiss = { showSpendCapDialog = false }
@@ -2014,7 +2013,7 @@ fun SettingsScreen(
                 Button(
                     enabled = pinInput.length == 4,
                     onClick = {
-                        scope.launch { vm.repo.settings.setAppLock(AppLockMode.PIN, pinInput) }
+                        vm.setAppLock(AppLockMode.PIN, pinInput)
                         showPinSetupDialog = false
                         onShowMessage("PIN lock enabled")
                     },
@@ -2173,7 +2172,7 @@ fun SettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(core, style = MaterialTheme.typography.titleSmall, color = t.text)
-                                TextButton(onClick = { scope.launch { vm.repo.settings.unmuteSmsSenderCore(core) } }) {
+                                TextButton(onClick = { vm.unmuteSmsSenderCore(core) }) {
                                     Text("Unmute", color = t.accentStrong)
                                 }
                             }

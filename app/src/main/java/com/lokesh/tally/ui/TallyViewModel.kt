@@ -11,6 +11,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lokesh.tally.TallyApplication
 import com.lokesh.tally.data.*
+import com.lokesh.tally.util.AiPromptSuite
+import com.lokesh.tally.util.AiPromptWindow
 import com.lokesh.tally.util.CurrencySpec
 import com.lokesh.tally.util.Dates
 import com.lokesh.tally.util.HourlyWorth
@@ -192,7 +194,7 @@ class SessionTabState {
 }
 
 class TallyViewModel(app: Application) : AndroidViewModel(app) {
-    val repo: TallyRepository = (app as TallyApplication).repository
+    private val repo: TallyRepository = (app as TallyApplication).repository
     val sessionUi = SessionTabState()
 
     val settings: StateFlow<AppSettings?> = repo.settings.flow
@@ -284,6 +286,67 @@ class TallyViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setUserName(name: String) = viewModelScope.launch {
         repo.settings.setUserName(name)
+    }
+
+    fun setThemeMode(mode: Int) = viewModelScope.launch {
+        repo.settings.setThemeMode(mode)
+    }
+
+    fun setAccentIndex(idx: Int) = viewModelScope.launch {
+        repo.settings.setAccentIndex(idx)
+    }
+
+    fun setAmoled(enabled: Boolean) = viewModelScope.launch {
+        repo.settings.setAmoled(enabled)
+    }
+
+    fun setHaptics(enabled: Boolean) = viewModelScope.launch {
+        repo.settings.setHaptics(enabled)
+    }
+
+    fun setBlurOnStartup(enabled: Boolean) = viewModelScope.launch {
+        repo.settings.setBlurOnStartup(enabled)
+    }
+
+    fun setAppLock(mode: Int, rawPin: String? = null, onDone: (() -> Unit)? = null) = viewModelScope.launch {
+        repo.settings.setAppLock(mode, rawPin)
+        onDone?.invoke()
+    }
+
+    fun setMonthlyCap(useCap: Boolean, capMinor: Long) = viewModelScope.launch {
+        repo.settings.setMonthlyCap(useCap, capMinor)
+    }
+
+    fun unmuteSmsSenderCore(senderCore: String) = viewModelScope.launch {
+        repo.settings.unmuteSmsSenderCore(senderCore)
+    }
+
+    suspend fun buildAiAdvisorPromptSuite(window: AiPromptWindow, maskNames: Boolean): AiPromptSuite =
+        repo.buildAiAdvisorPromptSuite(window, maskNames)
+
+    suspend fun getDatabaseSummaryReadOnly(): DatabaseHealthReport =
+        repo.getDatabaseSummaryReadOnly()
+
+    suspend fun auditAndReconcileDatabase(): DatabaseHealthReport =
+        repo.auditAndReconcileDatabase()
+
+    suspend fun createCategoryReturningId(category: Category): Long =
+        repo.saveCategory(category)
+
+    suspend fun createIncomeStreamReturningId(stream: IncomeStream): Long =
+        repo.saveIncomeStream(stream)
+
+    suspend fun createAccountReturningId(account: Account): Long =
+        repo.saveAccount(account)
+
+    suspend fun createVirtualFundReturningId(fund: VirtualFund): Long =
+        repo.saveVirtualFund(fund)
+
+    suspend fun createInvestmentReturningId(investment: Investment): Long =
+        repo.saveInvestment(investment)
+
+    fun deleteEntryById(entryId: Long) = viewModelScope.launch {
+        repo.deleteEntryById(entryId)
     }
 
     fun setPulseCardPreferences(

@@ -41,7 +41,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lokesh.tally.data.*
+import com.lokesh.tally.ui.components.InlineCreateAccountDialog
+import com.lokesh.tally.ui.components.InlineCreateInvestmentDialog
+import com.lokesh.tally.ui.components.InlineCreatePersonDialog
 import com.lokesh.tally.ui.components.MoneyText
+import com.lokesh.tally.ui.components.TaxonomyGroup
 import com.lokesh.tally.ui.components.fmtMoney
 import com.lokesh.tally.ui.theme.LocalCurrencySpec
 import com.lokesh.tally.ui.theme.Palette
@@ -403,8 +407,17 @@ fun SmsReviewSheet(
     }
 
     pendingCreateAccountReq?.let { req ->
-        CreateAccountFromSmsDialog(
-            req = req,
+        InlineCreateAccountDialog(
+            initialKind = req.initialKind,
+            initialName = req.suggestedName,
+            initialLast4 = req.suggestedLast4,
+            allowKindPicker = true,
+            subtitle = "Create this account and link pending SMS${req.suggestedLast4.takeIf { it.isNotBlank() }?.let { " ending ••$it" }.orEmpty()} after your confirmation.",
+            suggestedPreTxnOpeningMinor = req.suggestedPreTxnOpeningMinor,
+            latestSmsAvlMinor = req.latestSmsAvlMinor,
+            suggestedCardLimitMinor = req.suggestedCardLimitMinor,
+            confirmLabel = "Create & Link",
+            allowBlankNameFallback = true,
             onConfirm = { name, kind, last4, openingOrLimitMinor ->
                 onCreateAccountFromSms(
                     req.pendingItemId,
@@ -421,8 +434,15 @@ fun SmsReviewSheet(
     }
 
     pendingCreateInvReq?.let { req ->
-        CreateInvestmentFromSmsDialog(
-            req = req,
+        val spec = LocalCurrencySpec.current
+        InlineCreateInvestmentDialog(
+            initialName = req.suggestedName,
+            subtitle = "Create a bucket to track total invested principal and link this SIP / investment SMS.",
+            showAssetClassPicker = true,
+            nameLabel = "Bucket name",
+            principalLabel = "Existing invested before this SIP (${spec.symbol.trim()}, optional)",
+            confirmLabel = "Create & Link",
+            allowBlankNameFallback = true,
             onConfirm = { name, assetClass, emoji, existingPrincipalMinor ->
                 onCreateInvestmentFromSms(
                     req.pendingItemId,
@@ -438,7 +458,10 @@ fun SmsReviewSheet(
     }
 
     pendingCreatePersonItemId?.let { pendingId ->
-        CreatePersonFromSmsDialog(
+        InlineCreatePersonDialog(
+            title = "Add Person",
+            fieldLabel = "Person's name",
+            confirmLabel = "Add & Link",
             onConfirm = { name ->
                 onCreatePersonFromSms(pendingId, name)
                 pendingCreatePersonItemId = null
@@ -684,13 +707,9 @@ private fun PendingSmsReviewCard(
                         onDismissRequest = { showTypeMenu = false },
                         containerColor = t.card
                     ) {
-                        val mainTypeOptions = listOf(
-                            "EXPENSE" to "💸 Expense",
-                            "INCOME" to "💰 Income",
-                            "TRANSFER" to "⇄ Transfer",
-                            "INVEST" to "📈 Invest",
-                        )
-                        mainTypeOptions.forEach { (groupCode, tName) ->
+                        TaxonomyGroup.entries.forEach { group ->
+                            val groupCode = group.name
+                            val tName = group.label
                             DropdownMenuItem(
                                 text = {
                                     Text(
@@ -1900,341 +1919,11 @@ private data class SmsNewAccountRequest(
     val suggestedCardLimitMinor: Long?,
 )
 
-@Composable
-private fun CreateAccountFromSmsDialog(
-    req: SmsNewAccountRequest,
-    onConfirm: (name: String, kind: String, last4: String, openingOrLimitMinor: Long) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val t = tally
-    val spec = LocalCurrencySpec.current
-    val prefillOpeningStr = remember(req, spec) {
-        if (req.initialKind != AccountKind.CREDIT_CARD &&
-            req.suggestedPreTxnOpeningMinor != null &&
-            req.suggestedPreTxnOpeningMinor >= 0L
-        ) {
-            MoneyFormat.formatPlainInput(req.suggestedPreTxnOpeningMinor, spec)
-        } else ""
-    }
-    var kind by remember(req) { mutableStateOf(req.initialKind) }
-    var name by remember(req) { mutableStateOf(req.suggestedName) }
-    var last4 by remember(req) { mutableStateOf(req.suggestedLast4) }
-    var amountInput by remember(req) { mutableStateOf(prefillOpeningStr) }
-
-    val isCard = kind == AccountKind.CREDIT_CARD
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = t.card,
-        shape = RoundedCornerShape(26.dp),
-        title = {
-            Text(
-                if (isCard) "Add Credit Card" else "Add Bank / Wallet",
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                color = t.text
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    "Create this account and link pending SMS${last4.takeIf { it.isNotBlank() }?.let { " ending ••$it" }.orEmpty()} after your confirmation.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = t.textMuted
-                )
-
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(
-                        AccountKind.BANK to "🏦 Bank",
-                        AccountKind.CREDIT_CARD to "💳 Card",
-                        AccountKind.UPI_WALLET to "📱 Wallet",
-                    ).forEach { (kCode, kLabel) ->
-                        val selected = kind == kCode
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(50))
-                                .background(if (selected) t.accentStrong.copy(alpha = 0.16f) else t.cardAlt)
-                                .border(
-                                    1.dp,
-                                    if (selected) t.accentStrong else Color.Transparent,
-                                    RoundedCornerShape(50)
-                                )
-                                .clickable {
-                                    if (kCode == AccountKind.CREDIT_CARD && kind != AccountKind.CREDIT_CARD && amountInput == prefillOpeningStr) {
-                                        amountInput = ""
-                                    } else if (kCode != AccountKind.CREDIT_CARD && kind == AccountKind.CREDIT_CARD && amountInput.isBlank()) {
-                                        amountInput = prefillOpeningStr
-                                    }
-                                    kind = kCode
-                                }
-                                .padding(vertical = 7.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                kLabel,
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                ),
-                                color = if (selected) t.accentStrong else t.textMuted
-                            )
-                        }
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it.take(30) },
-                        label = { Text("Name") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1.35f)
-                    )
-                    OutlinedTextField(
-                        value = last4,
-                        onValueChange = { last4 = it.filter { ch -> ch.isDigit() }.take(4) },
-                        label = { Text("Last 4") },
-                        placeholder = { Text("1234") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(0.85f)
-                    )
-                }
-
-                OutlinedTextField(
-                    value = amountInput,
-                    onValueChange = { amountInput = it.filter { ch -> ch.isDigit() || ch == '.' } },
-                    label = {
-                        Text(
-                            if (isCard) "Credit limit (${spec.symbol.trim()}, optional)"
-                            else "Balance before this SMS (${spec.symbol.trim()}, optional)"
-                        )
-                    },
-                    placeholder = { Text("0") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                if (!isCard && req.suggestedPreTxnOpeningMinor != null && req.suggestedPreTxnOpeningMinor >= 0L) {
-                    val plainStr = MoneyFormat.formatPlainInput(req.suggestedPreTxnOpeningMinor, spec)
-                    val avlNote = req.latestSmsAvlMinor?.let { " → ${fmtMoney(it)} after confirm" }.orEmpty()
-                    Text(
-                        if (amountInput == plainStr) {
-                            "Auto-filled from SMS Avl Bal (${fmtMoney(req.suggestedPreTxnOpeningMinor)} before SMS$avlNote)"
-                        } else {
-                            "Tap to restore ${fmtMoney(req.suggestedPreTxnOpeningMinor)} from SMS$avlNote"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = t.accentStrong,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { amountInput = plainStr }
-                            .padding(vertical = 2.dp)
-                    )
-                } else if (isCard && req.suggestedCardLimitMinor != null && req.suggestedCardLimitMinor > 0L) {
-                    val divisor = Math.pow(10.0, spec.minorDigits.toDouble())
-                    val plainStr = (req.suggestedCardLimitMinor / divisor.toLong()).toString()
-                    Text(
-                        "SMS reported available limit: ${fmtMoney(req.suggestedCardLimitMinor)} (tap to use)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = t.accentStrong,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { amountInput = plainStr }
-                            .padding(vertical = 2.dp)
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val minor = MoneyFormat.parseInputToMinor(amountInput, spec) ?: 0L
-                    onConfirm(
-                        name.trim().ifBlank { if (isCard) "Credit Card" else "Bank Account" },
-                        kind,
-                        last4,
-                        minor,
-                    )
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
-            ) {
-                Text("Create & Link", color = Color.White)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
 
 private data class SmsNewInvestmentRequest(
     val pendingItemId: Long,
     val suggestedName: String,
 )
-
-@Composable
-private fun CreateInvestmentFromSmsDialog(
-    req: SmsNewInvestmentRequest,
-    onConfirm: (name: String, assetClass: String, emoji: String, existingPrincipalMinor: Long) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val t = tally
-    val spec = LocalCurrencySpec.current
-    var assetClass by remember(req) { mutableStateOf(AssetClass.MUTUAL_FUND) }
-    var emoji by remember(req) { mutableStateOf(AssetClass.defaultEmoji(AssetClass.MUTUAL_FUND)) }
-    var name by remember(req) { mutableStateOf(req.suggestedName) }
-    var principalInput by remember(req) { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = t.card,
-        shape = RoundedCornerShape(26.dp),
-        title = {
-            Text(
-                "Add Investment Bucket",
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                color = t.text
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    "Create a bucket to track total invested principal and link this SIP / investment SMS.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = t.textMuted
-                )
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    AssetClass.all.forEach { ac ->
-                        val selected = assetClass == ac
-                        Box(
-                            Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(if (selected) t.accentStrong.copy(alpha = 0.16f) else t.cardAlt)
-                                .border(
-                                    1.dp,
-                                    if (selected) t.accentStrong else Color.Transparent,
-                                    RoundedCornerShape(50)
-                                )
-                                .clickable {
-                                    assetClass = ac
-                                    emoji = AssetClass.defaultEmoji(ac)
-                                }
-                                .padding(horizontal = 11.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                AssetClass.label(ac),
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                ),
-                                color = if (selected) t.accentStrong else t.textMuted
-                            )
-                        }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = emoji,
-                        onValueChange = { emoji = it.take(4) },
-                        label = { Text("Icon") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.width(68.dp)
-                    )
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it.take(36) },
-                        label = { Text("Bucket name") },
-                        placeholder = { Text("e.g. Parag Parikh SIP") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                OutlinedTextField(
-                    value = principalInput,
-                    onValueChange = { principalInput = it.filter { ch -> ch.isDigit() || ch == '.' } },
-                    label = { Text("Existing invested before this SIP (${spec.symbol.trim()}, optional)") },
-                    placeholder = { Text("0") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val minor = MoneyFormat.parseInputToMinor(principalInput, spec) ?: 0L
-                    onConfirm(
-                        name.trim().ifBlank { AssetClass.label(assetClass) },
-                        assetClass,
-                        emoji.ifBlank { AssetClass.defaultEmoji(assetClass) },
-                        minor,
-                    )
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
-            ) {
-                Text("Create & Link", color = Color.White)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-
-@Composable
-private fun CreatePersonFromSmsDialog(
-    onConfirm: (name: String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val t = tally
-    var name by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = t.card,
-        shape = RoundedCornerShape(26.dp),
-        title = { Text("Add Person") },
-        text = {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it.take(30) },
-                label = { Text("Person's name") },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val clean = name.trim()
-                    if (clean.isNotEmpty()) onConfirm(clean)
-                },
-                enabled = name.trim().isNotEmpty(),
-                colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong)
-            ) {
-                Text("Add & Link", color = Color.White)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
 
 private data class Quad(
     val label: String,

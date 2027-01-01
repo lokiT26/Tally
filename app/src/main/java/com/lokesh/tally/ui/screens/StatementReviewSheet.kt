@@ -36,7 +36,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lokesh.tally.data.*
+import com.lokesh.tally.ui.components.InlineCreateAccountDialog
+import com.lokesh.tally.ui.components.InlineCreateCategoryDialog
+import com.lokesh.tally.ui.components.InlineCreateInvestmentDialog
+import com.lokesh.tally.ui.components.InlineCreatePersonDialog
 import com.lokesh.tally.ui.components.MoneyText
+import com.lokesh.tally.ui.components.TaxonomyChipStrip
+import com.lokesh.tally.ui.components.TaxonomyGroup
 import com.lokesh.tally.ui.theme.LocalCurrencySpec
 import com.lokesh.tally.ui.theme.Palette
 import com.lokesh.tally.ui.theme.tally
@@ -975,86 +981,37 @@ fun StatementReviewSheet(
 
     // Inline + Add Investment Bucket Dialog
     pendingCreateInvRowIdx?.let { targetRowIdx ->
-        var invName by remember { mutableStateOf("") }
-        var principalText by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { pendingCreateInvRowIdx = null },
-            containerColor = t.card,
-            shape = RoundedCornerShape(28.dp),
-            title = { Text("Add Investment Bucket") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = invName,
-                        onValueChange = { invName = it },
-                        label = { Text("e.g. Parag Parikh Flexi Cap SIP") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = principalText,
-                        onValueChange = { principalText = it },
-                        label = { Text("Existing principal before statement (optional)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+        InlineCreateInvestmentDialog(
+            initialName = "",
+            subtitle = null,
+            showAssetClassPicker = false,
+            nameLabel = "e.g. Parag Parikh Flexi Cap SIP",
+            principalLabel = "Existing principal before statement (optional)",
+            confirmLabel = "Add & Link",
+            allowBlankNameFallback = false,
+            onConfirm = { nm, assetClass, emoji, principal ->
+                pendingCreateInvRowIdx = null
+                onCreateInvestment(nm, assetClass, emoji, principal) { newId ->
+                    updateRow(targetRowIdx) { it.copy(suggestedInvestmentId = newId) }
                 }
             },
-            confirmButton = {
-                Button(
-                    enabled = invName.isNotBlank(),
-                    onClick = {
-                        val principal = MoneyFormat.parseInputToMinor(principalText, spec) ?: 0L
-                        val nm = invName.trim()
-                        pendingCreateInvRowIdx = null
-                        onCreateInvestment(nm, AssetClass.MUTUAL_FUND, "📈", principal) { newId ->
-                            updateRow(targetRowIdx) { it.copy(suggestedInvestmentId = newId) }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong),
-                ) { Text("Add & Link", color = Color.White) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingCreateInvRowIdx = null }) { Text("Cancel") }
-            },
+            onDismiss = { pendingCreateInvRowIdx = null },
         )
     }
 
     // Inline + Add Person Dialog
     pendingCreatePersonRowIdx?.let { targetRowIdx ->
-        var pName by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { pendingCreatePersonRowIdx = null },
-            containerColor = t.card,
-            shape = RoundedCornerShape(28.dp),
-            title = { Text("Add Person") },
-            text = {
-                OutlinedTextField(
-                    value = pName,
-                    onValueChange = { pName = it },
-                    label = { Text("Name") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+        InlineCreatePersonDialog(
+            title = "Add Person",
+            fieldLabel = "Name",
+            confirmLabel = "Add & Link",
+            onConfirm = { nm ->
+                pendingCreatePersonRowIdx = null
+                onCreatePerson(nm) { newId ->
+                    updateRow(targetRowIdx) { it.copy(suggestedPersonId = newId) }
+                }
             },
-            confirmButton = {
-                Button(
-                    enabled = pName.isNotBlank(),
-                    onClick = {
-                        val nm = pName.trim()
-                        pendingCreatePersonRowIdx = null
-                        onCreatePerson(nm) { newId ->
-                            updateRow(targetRowIdx) { it.copy(suggestedPersonId = newId) }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong),
-                ) { Text("Add & Link", color = Color.White) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingCreatePersonRowIdx = null }) { Text("Cancel") }
-            },
+            onDismiss = { pendingCreatePersonRowIdx = null },
         )
     }
 
@@ -1108,155 +1065,56 @@ fun StatementReviewSheet(
     }
     // Inline + Add Person for Bill Split Dialog
     pendingCreatePersonForSplitRowIdx?.let { targetRowIdx ->
-        var pName by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { pendingCreatePersonForSplitRowIdx = null },
-            containerColor = t.card,
-            shape = RoundedCornerShape(28.dp),
-            title = { Text("Add Person to Split") },
-            text = {
-                OutlinedTextField(
-                    value = pName,
-                    onValueChange = { pName = it },
-                    label = { Text("Name") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+        InlineCreatePersonDialog(
+            title = "Add Person to Split",
+            fieldLabel = "Name",
+            confirmLabel = "Add & Split",
+            onConfirm = { nm ->
+                pendingCreatePersonForSplitRowIdx = null
+                onCreatePerson(nm) { newId ->
+                    updateRow(targetRowIdx) { cur ->
+                        val ids = (cur.splits.map { it.personId } + newId).distinct()
+                        val perShare = if (ids.isNotEmpty()) cur.rawRow.amountMinor / (ids.size + 1) else 0L
+                        cur.copy(splits = ids.map { StatementRowSplit(it, perShare.coerceAtLeast(1L)) })
+                    }
+                }
             },
-            confirmButton = {
-                Button(
-                    enabled = pName.isNotBlank(),
-                    onClick = {
-                        val nm = pName.trim()
-                        pendingCreatePersonForSplitRowIdx = null
-                        onCreatePerson(nm) { newId ->
-                            updateRow(targetRowIdx) { cur ->
-                                val ids = (cur.splits.map { it.personId } + newId).distinct()
-                                val perShare = if (ids.isNotEmpty()) cur.rawRow.amountMinor / (ids.size + 1) else 0L
-                                cur.copy(splits = ids.map { StatementRowSplit(it, perShare.coerceAtLeast(1L)) })
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong),
-                ) { Text("Add & Split", color = Color.White) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingCreatePersonForSplitRowIdx = null }) { Text("Cancel") }
-            },
+            onDismiss = { pendingCreatePersonForSplitRowIdx = null },
         )
     }
 
     // Inline + New Category Dialog
     pendingCreateCatRowIdx?.let { targetRowIdx ->
-        var catName by remember { mutableStateOf("") }
-        var catEmoji by remember { mutableStateOf("🏷️") }
-        AlertDialog(
-            onDismissRequest = { pendingCreateCatRowIdx = null },
-            containerColor = t.card,
-            shape = RoundedCornerShape(28.dp),
-            title = { Text("New Expense Category") },
-            text = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = catEmoji,
-                        onValueChange = { catEmoji = it.take(2) },
-                        label = { Text("Icon") },
-                        singleLine = true,
-                        modifier = Modifier.width(68.dp),
-                    )
-                    OutlinedTextField(
-                        value = catName,
-                        onValueChange = { catName = it },
-                        label = { Text("Category name") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
-                        modifier = Modifier.weight(1f),
-                    )
+        InlineCreateCategoryDialog(
+            title = "New Expense Category",
+            confirmLabel = "Create & Use",
+            onConfirm = { nm, em ->
+                pendingCreateCatRowIdx = null
+                onCreateCategory(nm, em) { newCatId ->
+                    updateRow(targetRowIdx) { it.copy(suggestedCategoryId = newCatId) }
                 }
             },
-            confirmButton = {
-                Button(
-                    enabled = catName.isNotBlank(),
-                    onClick = {
-                        val nm = catName.trim()
-                        val em = catEmoji.ifBlank { "🏷️" }
-                        pendingCreateCatRowIdx = null
-                        onCreateCategory(nm, em) { newCatId ->
-                            updateRow(targetRowIdx) { it.copy(suggestedCategoryId = newCatId) }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong),
-                ) { Text("Create & Use", color = Color.White) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingCreateCatRowIdx = null }) { Text("Cancel") }
-            },
+            onDismiss = { pendingCreateCatRowIdx = null },
         )
     }
 
     // Inline + Add Credit Card / Bank Account Dialog (for Card Bill & Account Transfer rows)
     pendingCreateInlineAccReq?.let { (targetRowIdx, accKind, asTarget) ->
-        val creatingCard = accKind == AccountKind.CREDIT_CARD
-        var name by remember { mutableStateOf("") }
-        var last4 by remember { mutableStateOf("") }
-        var balOrLimit by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { pendingCreateInlineAccReq = null },
-            containerColor = t.card,
-            shape = RoundedCornerShape(28.dp),
-            title = { Text("Add ${if (creatingCard) "Credit Card" else "Bank Account"}") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text(if (creatingCard) "Card name (e.g. HDFC Millennia)" else "Bank name (e.g. SBI Savings)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = last4,
-                            onValueChange = { last4 = it.filter { ch -> ch.isDigit() }.take(4) },
-                            label = { Text("Last 4 (opt)") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(0.9f),
-                        )
-                        OutlinedTextField(
-                            value = balOrLimit,
-                            onValueChange = { balOrLimit = it.filter { ch -> ch.isDigit() || ch == '.' } },
-                            label = { Text(if (creatingCard) "Limit (${spec.symbol.trim()})" else "Balance (${spec.symbol.trim()})") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.weight(1.2f),
-                        )
+        InlineCreateAccountDialog(
+            initialKind = accKind,
+            allowKindPicker = false,
+            confirmLabel = "Add & Link",
+            allowBlankNameFallback = false,
+            onConfirm = { nm, kind, l4, amt ->
+                pendingCreateInlineAccReq = null
+                onCreateInlineAccount(nm, kind, l4, amt) { newAccId, _ ->
+                    updateRow(targetRowIdx) { cur ->
+                        if (asTarget) cur.copy(targetAccountId = newAccId)
+                        else cur.copy(accountId = newAccId)
                     }
                 }
             },
-            confirmButton = {
-                Button(
-                    enabled = name.isNotBlank(),
-                    onClick = {
-                        val nm = name.trim()
-                        val l4 = last4
-                        val amt = MoneyFormat.parseInputToMinor(balOrLimit, spec) ?: 0L
-                        pendingCreateInlineAccReq = null
-                        onCreateInlineAccount(nm, accKind, l4, amt) { newAccId, _ ->
-                            updateRow(targetRowIdx) { cur ->
-                                if (asTarget) cur.copy(targetAccountId = newAccId)
-                                else cur.copy(accountId = newAccId)
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = t.accentStrong),
-                ) { Text("Add & Link", color = Color.White) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingCreateInlineAccReq = null }) { Text("Cancel") }
-            },
+            onDismiss = { pendingCreateInlineAccReq = null },
         )
     }
 
@@ -1593,91 +1451,73 @@ private fun StatementRowCard(
                 )
 
                 // Unified 4 Main Types matching QuickLogSheet & SmsReviewSheet
-                val mainGroup = when (row.detectedType) {
-                    EntryType.EXPENSE, EntryType.LOAN_EMI_PAYMENT -> 0
-                    EntryType.INCOME -> 1
-                    EntryType.ACCOUNT_TRANSFER, EntryType.CARD_BILL_PAYMENT,
-                    EntryType.IOU_LEND, EntryType.IOU_BORROW,
-                    EntryType.IOU_SETTLE_IN, EntryType.IOU_SETTLE_OUT -> 2
-                    else -> 3
-                }
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf(
-                        0 to "💸 Expense",
-                        1 to "💰 Income",
-                        2 to "⇄ Transfer",
-                        3 to "📈 Invest",
-                    ).forEach { (grp, label) ->
-                        StmtFilterChip(label, mainGroup == grp) {
-                            when (grp) {
-                                0 -> onUpdateRow(
+                val mainGroup = TaxonomyGroup.fromEntryType(row.detectedType)
+                TaxonomyChipStrip(
+                    selected = mainGroup,
+                    onSelect = { grp ->
+                        when (grp) {
+                            TaxonomyGroup.EXPENSE -> onUpdateRow(
+                                row.copy(
+                                    detectedType = EntryType.EXPENSE,
+                                    accountId = statementAccountId,
+                                    targetAccountId = null,
+                                    suggestedCategoryId = row.suggestedCategoryId ?: categories.firstOrNull()?.id,
+                                    suggestedStreamId = null,
+                                    suggestedInvestmentId = null,
+                                    suggestedEmiLoanId = null,
+                                    suggestedPersonId = null,
+                                )
+                            )
+                            TaxonomyGroup.INCOME -> onUpdateRow(
+                                row.copy(
+                                    detectedType = EntryType.INCOME,
+                                    accountId = statementAccountId,
+                                    targetAccountId = null,
+                                    suggestedStreamId = row.suggestedStreamId ?: streams.firstOrNull()?.id,
+                                    suggestedCategoryId = null,
+                                    suggestedInvestmentId = null,
+                                    suggestedEmiLoanId = null,
+                                    suggestedPersonId = null,
+                                )
+                            )
+                            TaxonomyGroup.TRANSFER -> {
+                                val otherLiquid = accounts.firstOrNull { !it.archived && AccountKind.isLiquid(it.kind) && it.kind != AccountKind.CASH && it.id != statementAccountId }
+                                val isCredit = row.rawRow.isCredit
+                                onUpdateRow(
                                     row.copy(
-                                        detectedType = EntryType.EXPENSE,
-                                        accountId = statementAccountId,
-                                        targetAccountId = null,
-                                        suggestedCategoryId = row.suggestedCategoryId ?: categories.firstOrNull()?.id,
+                                        detectedType = EntryType.ACCOUNT_TRANSFER,
+                                        accountId = if (isCredit) otherLiquid?.id else statementAccountId,
+                                        targetAccountId = if (isCredit) statementAccountId else otherLiquid?.id,
+                                        suggestedCategoryId = null,
                                         suggestedStreamId = null,
                                         suggestedInvestmentId = null,
                                         suggestedEmiLoanId = null,
                                         suggestedPersonId = null,
                                     )
                                 )
-                                1 -> onUpdateRow(
+                            }
+                            TaxonomyGroup.INVEST -> {
+                                val tType = if (row.rawRow.isCredit) EntryType.INVEST_SELL else EntryType.INVEST_BUY
+                                onUpdateRow(
                                     row.copy(
-                                        detectedType = EntryType.INCOME,
+                                        detectedType = tType,
                                         accountId = statementAccountId,
                                         targetAccountId = null,
-                                        suggestedStreamId = row.suggestedStreamId ?: streams.firstOrNull()?.id,
+                                        suggestedInvestmentId = row.suggestedInvestmentId ?: investments.firstOrNull()?.id,
                                         suggestedCategoryId = null,
-                                        suggestedInvestmentId = null,
+                                        suggestedStreamId = null,
                                         suggestedEmiLoanId = null,
                                         suggestedPersonId = null,
                                     )
                                 )
-                                2 -> {
-                                    val otherLiquid = accounts.firstOrNull { !it.archived && AccountKind.isLiquid(it.kind) && it.kind != AccountKind.CASH && it.id != statementAccountId }
-                                    val isCredit = row.rawRow.isCredit
-                                    onUpdateRow(
-                                        row.copy(
-                                            detectedType = EntryType.ACCOUNT_TRANSFER,
-                                            accountId = if (isCredit) otherLiquid?.id else statementAccountId,
-                                            targetAccountId = if (isCredit) statementAccountId else otherLiquid?.id,
-                                            suggestedCategoryId = null,
-                                            suggestedStreamId = null,
-                                            suggestedInvestmentId = null,
-                                            suggestedEmiLoanId = null,
-                                            suggestedPersonId = null,
-                                        )
-                                    )
-                                }
-                                3 -> {
-                                    val tType = if (row.rawRow.isCredit) EntryType.INVEST_SELL else EntryType.INVEST_BUY
-                                    onUpdateRow(
-                                        row.copy(
-                                            detectedType = tType,
-                                            accountId = statementAccountId,
-                                            targetAccountId = null,
-                                            suggestedInvestmentId = row.suggestedInvestmentId ?: investments.firstOrNull()?.id,
-                                            suggestedCategoryId = null,
-                                            suggestedStreamId = null,
-                                            suggestedEmiLoanId = null,
-                                            suggestedPersonId = null,
-                                        )
-                                    )
-                                }
                             }
                         }
-                    }
-                }
+                    },
+                )
 
                 // Sub-Type & Target Controls per Main Group
                 when (mainGroup) {
-                    0 -> {
+                    TaxonomyGroup.EXPENSE -> {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             categories.filter { !it.archived }.forEach { cat ->
                                 StmtSmallActionPill(
@@ -1711,7 +1551,7 @@ private fun StatementRowCard(
                             }
                         }
                     }
-                    1 -> {
+                    TaxonomyGroup.INCOME -> {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             StmtSmallActionPill(
                                 text = "↩️ Refund",
@@ -1743,7 +1583,7 @@ private fun StatementRowCard(
                             }
                         }
                     }
-                    2 -> {
+                    TaxonomyGroup.TRANSFER -> {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
                                 EntryType.ACCOUNT_TRANSFER to "⇄ Account Transfer",

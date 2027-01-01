@@ -2947,21 +2947,26 @@ class TallyCoreTest {
 
     @Test
     fun customCategoryPersistence_neverDeletedByStartupOrRepo() {
-        val repoFile = listOf(
-            java.io.File("src/main/java/com/lokesh/tally/data/TallyRepository.kt"),
-            java.io.File("app/src/main/java/com/lokesh/tally/data/TallyRepository.kt"),
-        ).firstOrNull { it.isFile }
-        assertNotNull("Expected TallyRepository.kt", repoFile)
-        val text = repoFile!!.readText()
-        assertFalse("Repository must never hard-delete categories", text.contains("dao.deleteCategory("))
+        val dataDir = listOf(
+            java.io.File("src/main/java/com/lokesh/tally/data"),
+            java.io.File("app/src/main/java/com/lokesh/tally/data"),
+        ).firstOrNull { it.isDirectory }
+        assertNotNull("Expected data package directory", dataDir)
+        val repoLayerFiles = dataDir!!.listFiles()
+            ?.filter { it.isFile && it.extension == "kt" && it.name != "TallyDao.kt" }
+            .orEmpty()
+        assertTrue("Expected TallyRepository and extracted collaborators", repoLayerFiles.isNotEmpty())
+        val combinedText = repoLayerFiles.joinToString("\n") { it.readText() }
+        assertFalse("Repository layer must never hard-delete categories", combinedText.contains("dao.deleteCategory("))
         assertEquals(
             "clearAllCategories must only appear in resetToFreshSetup and importBackupJsonString",
             2,
-            Regex("""dao\.clearAllCategories\(\)""").findAll(text).count(),
+            Regex("""dao\.clearAllCategories\(\)""").findAll(combinedText).count(),
         )
+        val sampleSeederText = repoLayerFiles.firstOrNull { it.name == "SampleDataSeeder.kt" }?.readText().orEmpty()
         assertFalse(
             "Startup trimmer must never delete user categories by name",
-            text.contains("Travel & Trips") && text.contains("ensureDefaultCurrenciesAndMasterData"),
+            sampleSeederText.contains("Travel & Trips") && sampleSeederText.contains("ensureDefaultCurrenciesAndMasterData"),
         )
     }
 
@@ -4262,5 +4267,53 @@ class TallyCoreTest {
             people = listOf(Person(id = 9L, name = "Rahul")),
         )
         assertEquals(setOf("rahul", "aman", "priya"), known)
+    }
+
+    @Test
+    fun layerBoundary_viewModelRepoIsPrivateAndUiHasNoDirectRepoAccess() {
+        val repoField = com.lokesh.tally.ui.TallyViewModel::class.java.getDeclaredField("repo")
+        assertTrue(
+            "TallyViewModel.repo must be private",
+            java.lang.reflect.Modifier.isPrivate(repoField.modifiers),
+        )
+        val hasPublicGetRepo = com.lokesh.tally.ui.TallyViewModel::class.java.methods.any { it.name == "getRepo" }
+        assertFalse("TallyViewModel must not expose a public getRepo() accessor", hasPublicGetRepo)
+
+        val srcRoot = listOf(
+            java.io.File("src/main/java/com/lokesh/tally"),
+            java.io.File("app/src/main/java/com/lokesh/tally"),
+        ).firstOrNull { it.isDirectory }
+        assertNotNull("Expected main source root", srcRoot)
+        val uiFiles = buildList {
+            val mainActivity = java.io.File(srcRoot!!, "MainActivity.kt")
+            if (mainActivity.isFile) add(mainActivity)
+            java.io.File(srcRoot, "ui/screens").listFiles()?.filter { it.isFile && it.extension == "kt" }?.let(::addAll)
+            java.io.File(srcRoot, "ui/components").listFiles()?.filter { it.isFile && it.extension == "kt" }?.let(::addAll)
+        }
+        assertTrue("Expected UI Kotlin files", uiFiles.isNotEmpty())
+        val repoRefPattern = Regex("""\bvm\.repo\b|\b\.repo\b""")
+        val offenders = uiFiles.filter { repoRefPattern.containsMatchIn(it.readText()) }.map { it.name }
+        assertTrue("UI files must not bypass TallyViewModel via .repo: $offenders", offenders.isEmpty())
+    }
+
+    @Test
+    fun unifiedTaxonomy_fourTopLevelGroupsAndLabelsMatchContract() {
+        val groups = com.lokesh.tally.ui.components.TaxonomyGroup.entries
+        assertEquals(4, groups.size)
+        assertEquals(
+            listOf("💸 Expense", "💰 Income", "⇄ Transfer", "📈 Invest"),
+            groups.map { it.label },
+        )
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.EXPENSE, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.EXPENSE))
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.EXPENSE, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.LOAN_EMI_PAYMENT))
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.INCOME, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.INCOME))
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.TRANSFER, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.ACCOUNT_TRANSFER))
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.TRANSFER, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.CARD_BILL_PAYMENT))
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.TRANSFER, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.IOU_LEND))
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.TRANSFER, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.IOU_BORROW))
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.TRANSFER, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.IOU_SETTLE_IN))
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.TRANSFER, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.IOU_SETTLE_OUT))
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.INVEST, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.INVEST_BUY))
+        assertEquals(com.lokesh.tally.ui.components.TaxonomyGroup.INVEST, com.lokesh.tally.ui.components.TaxonomyGroup.fromEntryType(EntryType.INVEST_SELL))
     }
 }

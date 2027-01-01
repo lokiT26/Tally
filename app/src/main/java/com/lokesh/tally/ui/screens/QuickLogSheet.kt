@@ -12,6 +12,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
+import com.lokesh.tally.ui.components.TaxonomyGroup
+import com.lokesh.tally.ui.components.TaxonomyLabels
+import com.lokesh.tally.ui.components.TaxonomySegmentedStrip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.automirrored.rounded.CallSplit
@@ -1168,44 +1171,24 @@ internal fun QuickLogSheet(
             // =========================================================================
             // LAYER 1: 4 Main Tabs (44.dp — Switching preserves every tab's draft!)
             // =========================================================================
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(t.cardAlt)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                listOf(
-                    "Expense" to TopTab.EXPENSE,
-                    "Income" to TopTab.INCOME,
-                    "Transfer" to TopTab.TRANSFER,
-                    "Invest" to TopTab.INVEST,
-                ).forEach { (label, tab) ->
-                    val isSelected = activeTopTab == tab
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(50))
-                            .background(if (isSelected) t.accentStrong else Color.Transparent)
-                            .clickable {
-                                if (!isSelected) {
-                                    activeTopTab = tab
-                                    activePicker = null // Close dropdown while keeping all per-tab draft values!
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (isSelected) (if (t.dark) Color(0xFF121214) else Color.White) else t.textMuted
-                        )
+            TaxonomySegmentedStrip(
+                selected = when (activeTopTab) {
+                    TopTab.EXPENSE -> TaxonomyGroup.EXPENSE
+                    TopTab.INCOME -> TaxonomyGroup.INCOME
+                    TopTab.TRANSFER -> TaxonomyGroup.TRANSFER
+                    TopTab.INVEST -> TaxonomyGroup.INVEST
+                },
+                onSelect = { group ->
+                    val tab = when (group) {
+                        TaxonomyGroup.EXPENSE -> TopTab.EXPENSE
+                        TaxonomyGroup.INCOME -> TopTab.INCOME
+                        TaxonomyGroup.TRANSFER -> TopTab.TRANSFER
+                        TaxonomyGroup.INVEST -> TopTab.INVEST
                     }
-                }
-            }
+                    activeTopTab = tab
+                    activePicker = null // Close dropdown while keeping all per-tab draft values!
+                },
+            )
 
             Spacer(Modifier.height(14.dp))
 
